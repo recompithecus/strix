@@ -600,8 +600,11 @@ impl Fn {
             return Ok(";".into());
         }
         let m2 = w & 0xfffff0ff;
-        if m2 == 0xd503305f || m2 == 0xd50330bf || m2 == 0xd503309f || m2 == 0xd50330df {
-            return Ok(";".into());
+        if m2 == 0xd50330bf || m2 == 0xd503309f {
+            return Ok("host_dmb();".into()); // dmb / dsb (runtime.h: nothing on an x86-64 host)
+        }
+        if m2 == 0xd503305f || m2 == 0xd50330df {
+            return Ok(";".into()); // clrex / isb
         }
         un("system")
     }
@@ -753,9 +756,10 @@ impl Fn {
                 if size == 3 {
                     if load {
                         return Ok(format!(
-                            "{{ uint64_t a = {}; c->ex_addr = a; c->ex_val = rd64(a); c->ex_val2 = rd64(a + 8); \
+                            "{{ uint64_t a = {}; c->ex_addr = a; c->ex_val = rd64(a); c->ex_val2 = rd64(a + 8);{} \
                              uint64_t t1 = c->ex_val, t2 = c->ex_val2; {} {} }}",
                             xs(rn),
+                            if bits(w, 15, 15) != 0 { " host_dmb();" } else { "" },
                             set(rt, true, "t1"),
                             set(rt2, true, "t2")
                         ));
@@ -764,8 +768,9 @@ impl Fn {
                 }
                 if load {
                     return Ok(format!(
-                        "{{ uint64_t a = {}; c->ex_addr = a; c->ex_val = rd64(a); uint64_t t = c->ex_val; {} {} }}",
+                        "{{ uint64_t a = {}; c->ex_addr = a; c->ex_val = rd64(a); uint64_t t = c->ex_val;{} {} {} }}",
                         xs(rn),
+                        if bits(w, 15, 15) != 0 { " host_dmb();" } else { "" },
                         set(rt, true, "(uint32_t)t"),
                         set(rt2, true, "t >> 32")
                     ));
@@ -782,15 +787,17 @@ impl Fn {
                 ));
             }
             if o2 != 0 {
+                // ldar / stlr: acquire / release (runtime.h rda / wrl)
                 if load {
-                    return Ok(set(rt, true, &format!("rd{}({})", nb, xs(rn))));
+                    return Ok(set(rt, true, &format!("rda{}({})", nb, xs(rn))));
                 }
-                return Ok(format!("wr{}({}, {});", nb, xs(rn), r(rt, size == 3)));
+                return Ok(format!("wrl{}({}, {});", nb, xs(rn), r(rt, size == 3)));
             }
             if load {
                 return Ok(format!(
-                    "{{ uint64_t a = {}; c->ex_addr = a; c->ex_val = rd{}(a); {} }}",
+                    "{{ uint64_t a = {}; c->ex_addr = a; c->ex_val = {}{}(a); {} }}",
                     xs(rn),
+                    if bits(w, 15, 15) != 0 { "rda" } else { "rd" }, // ldaxr: an acquire load
                     nb,
                     set(rt, true, "c->ex_val")
                 ));
@@ -1426,6 +1433,14 @@ impl Fn {
                         (1, 0x05) => Some("X_UQSUB"),
                         (0, 0x12) => Some("X_MLA"),
                         (1, 0x12) => Some("X_MLS"),
+                        // issue 281: the picture book's movie decoder
+                        (0, 0x00) if !scalar && size < 3 => Some("X_SHADD"),
+                        (1, 0x00) if !scalar && size < 3 => Some("X_UHADD"),
+                        (0, 0x02) if !scalar && size < 3 => Some("X_SRHADD"),
+                        (1, 0x02) if !scalar && size < 3 => Some("X_URHADD"),
+                        (0, 0x0e) if !scalar && size < 3 => Some("X_SABD"),
+                        (1, 0x0e) if !scalar && size < 3 => Some("X_UABD"),
+                        (0, 0x16) if size == 1 || size == 2 => Some("X_SQDMULH"),
                         _ => None,
                     };
                     if let Some(op) = op {
@@ -1462,10 +1477,18 @@ impl Fn {
                     return Ok(format!("v_f1v({}, {}, {}, {}, {});", v(rd), v(rn), op, szb, fcount()));
                 }
                 if (u, opc) == (0, 0x12) && !scalar && size < 3 {
-                    return Ok(format!("v_xtn({}, {}, {});", v(rd), v(rn), size));
+                    return Ok(format!("v_xtn({}, {}, {}, {});", v(rd), v(rn), size, q));
                 }
                 if opc == 0x14 && !scalar && size < 3 {
                     return Ok(format!("v_qxtn({}, {}, {}, {}, {});", v(rd), v(rn), size, q, u));
+                }
+                // SQXTUN{2} (issue 281: the picture book's movie decoder): signed source, unsigned result
+                if (u, opc) == (1, 0x12) && !scalar && size < 3 {
+                    return Ok(format!("v_qxtn({}, {}, {}, {}, 2);", v(rd), v(rn), size, q));
+                }
+                // SHLL{2}: widen and shift left by the element size
+                if (u, opc) == (1, 0x13) && !scalar && size < 3 {
+                    return Ok(format!("v_shll({}, {}, {}, {}, 1, {});", v(rd), v(rn), 8 << size, size, q));
                 }
                 // [witchtime] rt_ext.h: FRINTN/M/P/Z/A (vector), FCVTAS/FCVTAU, {S,U}ADDLP, {S,U}ADALP
                 let mode = match (u, a, opc) {
@@ -1714,6 +1737,13 @@ impl Fn {
         }
         if matches!(opc, 0x12 | 0x13) && u == 0 && !scalar && es < 3 {
             return Ok(format!("v_sqshrn({}, {}, {}, {}, {}, {});", v(rd), v(rn), right, es, q, opc & 1));
+        }
+        // issue 281: SQSHRUN / SQRSHRUN{2}, {S,U}RSRA
+        if matches!(opc, 0x10 | 0x11) && u != 0 && !scalar && es < 3 {
+            return Ok(format!("v_sqshrn({}, {}, {}, {}, {}, {});", v(rd), v(rn), right, es, q, (opc & 1) + 2));
+        }
+        if opc == 0x06 {
+            return Ok(format!("v_rsra({}, {}, {}, {}, {}, {});", v(rd), v(rn), right, es, u, icount(es)));
         }
         if opc == 0x02 {
             return Ok(format!("v_sra({}, {}, {}, {}, {}, {});", v(rd), v(rn), right, es, u, icount(es)));

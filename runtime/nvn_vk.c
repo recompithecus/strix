@@ -33,6 +33,9 @@
 #define VKF_WIN32(X) X(VkResult, vkCreateWin32SurfaceKHR, (VkInstance, const VkWin32SurfaceCreateInfoKHR *, const VkAllocationCallbacks *, VkSurfaceKHR *))
 #else
 #include <SDL3/SDL_vulkan.h>                              /* Linux: the window is SDL's (display.c), and so is its surface */
+#ifdef __APPLE__
+#include <SDL3/SDL_init.h>                                /* SDL_RunOnMainThread (vk_surface_on_main) */
+#endif
 #define VKF_WIN32(X)
 #endif
 #include "nvn_front.h"
@@ -94,6 +97,7 @@ void display_before_present(void);
     X(void, vkDestroyFence, (VkDevice, VkFence, const VkAllocationCallbacks *)) \
     X(VkResult, vkWaitForFences, (VkDevice, uint32_t, const VkFence *, VkBool32, uint64_t)) \
     X(VkResult, vkResetFences, (VkDevice, uint32_t, const VkFence *))
+static void rc_flush(void);                             /* nvn_vk_rec.c (included by nvn_vk_draw.c) */
 #define X(ret, name, args) static ret (VKAPI_PTR *name) args;
 VKF(X)
 #undef X
@@ -114,6 +118,9 @@ static struct {
     VkDevice device;
     VkQueue queue;
     VkSurfaceKHR surface;
+#ifdef __APPLE__
+    char surface_error[256];                    /* macOS: SDL's message from the first thread (vk_surface_on_main) */
+#endif
     VkSwapchainKHR swapchain;
     VkSurfaceFormatKHR format;
     VkPresentModeKHR mode;
@@ -215,6 +222,19 @@ static int has_name(const VkExtensionProperties *e, uint32_t n, const char *name
 static void wait_last_submit(void);
 static int hdr_mode_want(void);                          /* nvn_vk_draw.c, finding 147: 0 SDR, 1 HDR10, 2 scRGB */
 static void hdr_views(int make);                         /* nvn_vk_draw.c: the swapchain images' views (1) / they and the 8-bit picture go (0) */
+/* [witchtime] Android answers VK_SUBOPTIMAL_KHR at every acquire and present while its compositor turns the picture (a
+ * portrait panel shown landscape: preTransform is IDENTITY, see swapchain_create). Taken as a reason to make the swapchain
+ * again, that was a wait for the whole GPU and a new swapchain every frame (an AYN Thor, a Shibuya street: 6 ms of each
+ * frame waiting, the game never a frame ahead of the GPU). There it counts only when the surface's size has changed. */
+static int swap_suboptimal(VkResult r) {
+    if (r != VK_SUBOPTIMAL_KHR) return 0;
+#ifdef __ANDROID__
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(V.gpu, V.surface, &caps) == VK_SUCCESS && caps.currentTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR &&
+        caps.currentExtent.width == V.extent.width && caps.currentExtent.height == V.extent.height) return 0;
+#endif
+    return 1;
+}
 static void swapchain_destroy(void) {
     if (!V.swapchain) return;
     wait_last_submit();                                  /* also resets the fence for the next submit */
@@ -251,8 +271,11 @@ static int swapchain_create(void) {
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);      /* [witchtime] SRC: WT_PCMENU_SHOT reads the presented picture */
     g_sc_src = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ci.preTransform = caps.currentTransform;
-    ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    /* [witchtime] the compositor turns the picture for a display in another orientation (Android: a portrait panel shown
+     * landscape); currentTransform would declare it turned already. Desktops report IDENTITY: no change there */
+    ci.preTransform = caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+    ci.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) || !caps.supportedCompositeAlpha ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+                      : (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha & -caps.supportedCompositeAlpha);   /* Android: INHERIT only */
     ci.presentMode = V.mode;
     ci.clipped = VK_TRUE;
     r = vkCreateSwapchainKHR(V.device, &ci, NULL, &V.swapchain);
@@ -308,6 +331,62 @@ static void *vk_sym(const char *name) {
     return p;
 }
 
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#include <unistd.h>
+#include <SDL3/SDL_video.h>
+/* [witchtime] The Turnip the app carries in place of the phone's driver, on an Adreno GPU (graphics.ini gpu_driver; WT_VK_DRIVER=<a library in the
+ * app's native folder> names another, empty = the phone's). libadrenotools gives a private copy of the system's loader whose driver lookup is hooked.
+ * A start that never reached its first frames leaves driver_probe behind, and the next one uses the phone's driver.
+ * shortcut: a game closed in its first seconds counts as such a start; a crash later in the game does not (gpu_driver = system is the way out). */
+static char g_vk_probe[MAX_PATH + 16];              /* "": not probing */
+static void *vk_own_loader(void) {
+    typedef void *(*Open)(int, int, const char *, const char *, const char *, const char *, const char *, void **);
+    const char *name = getenv("WT_VK_DRIVER");
+    Dl_info di;
+    char dir[512], probe[sizeof g_vk_probe] = "";
+    if (!name) {
+        if (gfx_options()->system_gpu_driver || access("/dev/kgsl-3d0", F_OK)) return NULL;
+        snprintf(probe, sizeof probe, "%s", gfx_options()->path);
+        if (strrchr(probe, '/')) strcpy(strrchr(probe, '/') + 1, "driver_probe");
+        if (!access(probe, F_OK)) { unlink(probe); printf("nvn_vk: Turnip did not reach a frame at the last start: the phone's own driver this time\n"); fflush(stdout); return NULL; }
+        name = "libvulkan_turnip.so";
+    }
+    if (!*name) return NULL;
+    /* [witchtime] Turnip picks tiled or direct rendering per pass by its own measurements; with our many small passes that
+     * load and store every target it went for tiles where direct is faster (a 720p Shibuya street on an Adreno 740:
+     * GPU 20.1 -> 17.7 ms a frame, 46 -> 53 fps). Read by the driver when it loads; a TU_DEBUG of the player's stays. */
+    setenv("TU_DEBUG", "sysmem", 0);
+    void *at = dlopen("libadrenotools.so", RTLD_NOW | RTLD_LOCAL);
+    Open open = at ? (Open)dlsym(at, "adrenotools_open_libvulkan") : NULL;
+    if (open && dladdr((void *)vk_own_loader, &di) && strrchr(di.dli_fname, '/')) {
+        snprintf(dir, sizeof dir, "%s", di.dli_fname);
+        strrchr(dir, '/')[1] = 0;
+        void *lib = open(RTLD_NOW | RTLD_LOCAL, 1 /* ADRENOTOOLS_DRIVER_CUSTOM */, NULL, dir, dir, name, NULL, NULL);
+        if (lib) {
+            FILE *f = probe[0] ? fopen(probe, "wb") : NULL;
+            if (f) { fclose(f); strcpy(g_vk_probe, probe); }
+            printf("nvn_vk: Vulkan driver %s%s in place of the phone's\n", dir, name); fflush(stdout);
+            return lib;
+        }
+    }
+    printf("nvn_vk: Vulkan driver %s could not be loaded: the phone's own driver\n", name); fflush(stdout);
+    return NULL;
+}
+/* SDL's Vulkan library is the system loader, which does not know an instance of the private one */
+static void vk_own_surface(void *hwnd) {
+    struct { int sType; const void *pNext; uint32_t flags; void *window; } si = {1000008000 /* VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR */, NULL, 0, NULL};
+    VkResult (*create)(VkInstance, const void *, const void *, VkSurfaceKHR *) = (void *)vkGetInstanceProcAddr(V.instance, "vkCreateAndroidSurfaceKHR");
+    si.window = SDL_GetPointerProperty(SDL_GetWindowProperties((SDL_Window *)hwnd), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+    VkResult r = create && si.window ? create(V.instance, &si, NULL, &V.surface) : VK_ERROR_INITIALIZATION_FAILED;
+    if (r != VK_SUCCESS) vk_fatal("vkCreateAndroidSurfaceKHR", r);
+}
+#endif
+#ifdef __APPLE__
+static void SDLCALL vk_surface_on_main(void *hwnd) {
+    if (!SDL_Vulkan_CreateSurface((SDL_Window *)hwnd, V.instance, NULL, &V.surface)) { V.surface = VK_NULL_HANDLE; snprintf(V.surface_error, sizeof V.surface_error, "%s", SDL_GetError()); }
+}
+#endif
 /* Render thread, once. Returns 1; any failure prints its cause and ends the process with code 5 (as the OpenGL path does). */
 int nvn_vk_init(void *hwnd) {
     static const char *const k_wanted[] = {"VK_KHR_swapchain", "VK_EXT_extended_dynamic_state3", "VK_EXT_vertex_input_dynamic_state", "VK_KHR_push_descriptor", "VK_EXT_custom_border_color",
@@ -315,7 +394,11 @@ int nvn_vk_init(void *hwnd) {
                                            "VK_EXT_index_type_uint8", "VK_EXT_full_screen_exclusive", "VK_EXT_blend_operation_advanced", "VK_KHR_pipeline_library"};
     VkResult r;
     V.hwnd = hwnd;
-    V.loader = LoadLibraryA("vulkan-1.dll");
+    V.loader = NULL;
+#ifdef __ANDROID__
+    int own_loader = (V.loader = vk_own_loader()) != NULL;
+#endif
+    if (!V.loader) V.loader = LoadLibraryA("vulkan-1.dll");
     if (!V.loader) { printf("nvn_vk: vulkan-1.dll cannot be loaded (error %lu): no Vulkan driver on this PC\n", GetLastError()); fflush(stdout); ExitProcess(5); }
 #define X(ret, name, args) name = vk_sym(#name);
     VKF(X)
@@ -345,6 +428,15 @@ int nvn_vk_init(void *hwnd) {
         if (!next) { printf("nvn_vk: SDL names no Vulkan surface extension: %s\n", SDL_GetError()); fflush(stdout); ExitProcess(5); }
     }
 #endif
+    int portability = 0;
+#ifdef __APPLE__
+    /* macOS: MoltenVK (Vulkan on Metal) is a "portability" driver, which the loader lists only when asked for */
+    if (has_name(iext, niext, "VK_KHR_portability_enumeration")) {
+        portability = 1;
+        for (uint32_t i = 0; i < next; i++) if (!strcmp(exts[i], "VK_KHR_portability_enumeration")) portability = 2;      /* SDL named it already */
+        if (portability == 1) exts[next++] = "VK_KHR_portability_enumeration";
+    }
+#endif
     if (has_name(iext, niext, "VK_EXT_swapchain_colorspace")) exts[next++] = "VK_EXT_swapchain_colorspace";      /* [Recomps#1] finding 147: the HDR colour spaces */
     { const char *e = getenv("WT_VK_VALIDATE"); V.validate = e && atoi(e) != 0; }
     if (V.validate) {
@@ -363,6 +455,7 @@ int nvn_vk_init(void *hwnd) {
     memset(&ici, 0, sizeof ici);
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO; ici.pApplicationInfo = &app;
     ici.enabledLayerCount = nlayers; ici.ppEnabledLayerNames = layers; ici.enabledExtensionCount = next; ici.ppEnabledExtensionNames = exts;
+    if (portability) ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
     r = vkCreateInstance(&ici, NULL, &V.instance);
     if (r != VK_SUCCESS) vk_fatal("vkCreateInstance", r);
     if (V.validate) {
@@ -385,7 +478,14 @@ int nvn_vk_init(void *hwnd) {
     si.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR; si.hinstance = GetModuleHandleA(NULL); si.hwnd = hwnd;
     r = vkCreateWin32SurfaceKHR(V.instance, &si, NULL, &V.surface);
     if (r != VK_SUCCESS) vk_fatal("vkCreateWin32SurfaceKHR", r);
+#elif defined(__APPLE__)
+    /* macOS: SDL makes the surface's Metal view in the window, which AppKit allows on the program's first thread only;
+     * nvn_gl_start waits there for this thread and runs what is handed over */
+    if (!SDL_RunOnMainThread(vk_surface_on_main, hwnd, true) || !V.surface) { printf("nvn_vk: SDL_Vulkan_CreateSurface: %s\n", V.surface_error); fflush(stdout); ExitProcess(5); }
 #else
+#ifdef __ANDROID__
+    if (own_loader) vk_own_surface(hwnd); else
+#endif
     if (!SDL_Vulkan_CreateSurface((SDL_Window *)hwnd, V.instance, NULL, &V.surface)) { printf("nvn_vk: SDL_Vulkan_CreateSurface: %s\n", SDL_GetError()); fflush(stdout); ExitProcess(5); }
 #endif
 
@@ -424,7 +524,16 @@ int nvn_vk_init(void *hwnd) {
         static const char *const k_type[5] = {"other", "integrated GPU", "discrete GPU", "virtual GPU", "CPU"};
         int type = p.deviceType >= 0 && p.deviceType <= 4 ? p.deviceType : 0;
         int usable = family >= 0 && p.apiVersion >= VK_API_VERSION_1_3;
-        int score = !usable ? -1 : type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : type == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 1 : 0;
+        int score = !usable ? -1 : type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 6 : type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 4 : type == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 2 : 0;
+#ifdef __APPLE__
+        if (usable) {   /* macOS: the same GPU can come twice, through MoltenVK and through Mesa's KosmicKrisp (Homebrew's mesa): MoltenVK,
+                         * the one this was tested and is faster with (docs/STATUS.md, "macOS"); gpu = <number> picks the other */
+            VkPhysicalDeviceDriverProperties drv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+            void (*props2)(VkPhysicalDevice, VkPhysicalDeviceProperties2 *) = (void *)GetProcAddress(V.loader, "vkGetPhysicalDeviceProperties2");
+            if (props2) { props2(gpus[i], &p2); if (drv.driverID == VK_DRIVER_ID_MOLTENVK) score++; }
+        }
+#endif
         printf("nvn_vk: device %u: %s (%s, vendor 0x%04x device 0x%04x), Vulkan %u.%u.%u, driver 0x%08x%s\n", (unsigned)i, p.deviceName, k_type[type], p.vendorID, p.deviceID,
                VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion), p.driverVersion,
                family < 0 ? " - cannot present to the window with a graphics + compute queue" : p.apiVersion < VK_API_VERSION_1_3 ? " - below Vulkan 1.3" : "");
@@ -458,8 +567,8 @@ int nvn_vk_init(void *hwnd) {
     vkGetDeviceQueue(V.device, V.family, 0, &V.queue);
 
     /* surface format: 8-bit BGRA / RGBA UNORM, sRGB colour space (the window texture's values are shown as they are, as the OpenGL blit does) */
-    VkSurfaceFormatKHR fmts[64];
-    uint32_t nfmt = 64;
+    VkSurfaceFormatKHR fmts[256];                         /* [witchtime] Mesa on Wayland lists 81 (9 formats in 9 colour spaces): 64 cut the HDR ones off */
+    uint32_t nfmt = 256;
     r = vkGetPhysicalDeviceSurfaceFormatsKHR(V.gpu, V.surface, &nfmt, fmts);
     if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !nfmt) vk_fatal("vkGetPhysicalDeviceSurfaceFormatsKHR", r);
     V.format.format = 0;
@@ -525,11 +634,12 @@ static void present_colour(const float rgba[4]) {
         r = vkAcquireNextImageKHR(V.device, V.swapchain, 1000000000ull, V.acquired, NULL, &index);
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { vk_ok("vkAcquireNextImageKHR", r); InterlockedIncrement64(&g_vk_skipped); return; }
-    int suboptimal = r == VK_SUBOPTIMAL_KHR;
+    int suboptimal = swap_suboptimal(r);
 
     VkCommandBufferBeginInfo bi;
     memset(&bi, 0, sizeof bi);
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    rc_flush();                                     /* nvn_vk_rec.c: this buffer is of the pool the recording thread writes into */
     vk_ok("vkResetCommandBuffer", vkResetCommandBuffer(V.cmd, 0));
     vk_ok("vkBeginCommandBuffer", vkBeginCommandBuffer(V.cmd, &bi));
     VkImageMemoryBarrier b;
@@ -563,7 +673,7 @@ static void present_colour(const float rgba[4]) {
     pr.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     pr.waitSemaphoreCount = 1; pr.pWaitSemaphores = &V.rendered; pr.swapchainCount = 1; pr.pSwapchains = &V.swapchain; pr.pImageIndices = &index;
     r = vkQueuePresentKHR(V.queue, &pr);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || suboptimal) { swapchain_destroy(); InterlockedIncrement64(&g_vk_recreated); }      /* made again at the next present */
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || swap_suboptimal(r) || suboptimal) { swapchain_destroy(); InterlockedIncrement64(&g_vk_recreated); }      /* made again at the next present */
     else vk_ok("vkQueuePresentKHR", r);
     InterlockedIncrement64(&g_vk_frames);
 }
@@ -641,6 +751,10 @@ void nvn_vk_selftest_hook(void) {
     ExitProcess(g_vk_errors || g_vk_skipped ? 1 : 0);
 }
 
+int nvn_vk_hdr_on(void) { return V.hdr != 0; }             /* [witchtime] pcmenu.c: the rows of HDR's brightness */
 #include "nvn_vk_draw.c"                                   /* everything that draws (session 2): not a build unit of its own */
 #include "nvn_vk_pcmenu.c"                                 /* [witchtime] the PC settings menu on the screen */
 #include "nvn_vk_fsr.c"                                    /* [witchtime] issue 118: FSR 3.1 as anti-aliasing */
+#include "nvn_vk_dlss.c"                                   /* [witchtime] issue 190: DLSS / DLAA with the player's nvngx_dlss.dll */
+#include "nvn_vk_fsr4.c"                                   /* [witchtime] FSR 4 with the player's amd_fidelityfx_*_vk.dll */
+#include "nvn_vk_fg.c"                                     /* [witchtime] issue 119: frame generation with the player's DLLs */

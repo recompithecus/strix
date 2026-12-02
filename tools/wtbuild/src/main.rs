@@ -1,3 +1,4 @@
+mod android;
 mod compile;
 mod fake;
 mod fps_census;
@@ -16,6 +17,7 @@ mod py;
 mod sdklift;
 mod setup;
 mod smoke;
+mod switch;
 mod tables;
 mod target;
 mod text;
@@ -89,6 +91,12 @@ fn main() {
             }
             lifter::eh::lift_main(&im, Path::new(&args[2]), &mut |l| println!("{}", l)).unwrap_or_else(|e| die(e));
         }
+        Some("native-table") if args.len() == 2 => {
+            // the patches of main run in place, as the game's table file has them (lifter/eh.rs native_table; developers)
+            let mut im = lifter::Image::main(std::fs::read(&args[1]).unwrap_or_else(|e| die(format!("{}: {}", args[1], e))));
+            lifter::eh::options_row_patches(&mut im).unwrap_or_else(|e| die(e));
+            print!("{}", lifter::eh::native_table(&im, &mut |l| eprintln!("{}", l)).unwrap_or_else(|e| die(e)));
+        }
         Some("setup") => std::process::exit(setup::main(&args[1..])),
         Some("check-freestanding") => std::process::exit(freestanding_check::main(&args)),
         Some("compile") => {
@@ -113,6 +121,16 @@ fn main() {
             let t = target::Target::from_args(&args).unwrap_or_else(|e| die(e));
             link::run_step(&repo, &clang, t, &setup::child_env, &mut |l| println!("{}", l)).unwrap_or_else(|e| die(e));
         }
+        Some("android") => {
+            // the Android build and the folder the phone's app reads (android.rs): wtbuild android [--out <folder>] [--adb]
+            let out = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+            android::run(&repo_root(&args), out, args.iter().any(|a| a == "--adb"), &mut |l| println!("{}", l)).unwrap_or_else(|e| die(e));
+        }
+        Some("phone") if args.len() >= 2 => {
+            // on the phone: the app's files folder from the player's dump to a game that starts (android.rs)
+            let dump = args.iter().position(|a| a == "--dump").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+            android::phone(Path::new(&args[1]), dump, &mut |l| println!("{}", l)).unwrap_or_else(|e| die(e));
+        }
         Some("smoke") => smoke::main(&args[1..]).unwrap_or_else(|e| die(e)),
         Some("runtime") => {
             // the prebuilt runtime of a release (CI): wtbuild runtime --out <dir> [--repo <dir>] [--target windows]
@@ -134,7 +152,7 @@ fn main() {
             let ini = args
                 .iter()
                 .find_map(|a| a.strip_prefix("--ini=").map(PathBuf::from))
-                .unwrap_or_else(|| repo_root(&args).join("config").join("mods.ini"));
+                .unwrap_or_else(|| util::mods_ini(&repo_root(&args)));
             let rest: Vec<&String> = args[1..]
                 .iter()
                 .enumerate()
@@ -174,7 +192,19 @@ fn main() {
             let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(PathBuf::from);
             let romfs = opt("--romfs").unwrap_or_else(|| repo.join("targets").join("romfs"));
             let jobs = opt("--jobs").and_then(|j| j.to_str()?.parse().ok()).unwrap_or_else(util::default_jobs);
-            texpack::run(&repo, &romfs, opt("--dump").as_deref(), jobs, &setup::child_env, &mut |l| println!("{}", l)).unwrap_or_else(|e| die(e));
+            // build/logs/textures.log too (#158): the launcher shows only the last lines
+            let logs = repo.join("build").join("logs");
+            let mut file = std::fs::create_dir_all(&logs).and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(logs.join("textures.log"))).ok();
+            let mut keep = |l: &str| file.as_mut().map(|f| writeln!(f, "{}", l).ok());
+            keep("\n$ wtbuild textures");
+            let r = texpack::run(&repo, &romfs, opt("--dump").as_deref(), jobs, &setup::child_env, &mut |l| {
+                keep(&l);
+                println!("{}", l)
+            });
+            r.unwrap_or_else(|e| {
+                keep(&e);
+                die(e)
+            });
         }
         Some("fake-nso") => fake::main(&args[1..]).unwrap_or_else(|e| die(e)),
         Some("nvn-procs") => {
@@ -217,6 +247,30 @@ fn main() {
             print_all(Ok(lprof::report(&String::from_utf8_lossy(&d), count(1, 6), count(2, 25), &mut lprof::file_syms)));
         }
         Some("perf-bench") => perf_bench::main(&args[1..]),
+        Some("extract") => {
+            let repo = repo_root(&args);
+            switch::main_extract(&args[1..], &repo).unwrap_or_else(|e| die(e));
+        }
+        Some("find-keys") => {
+            let repo = repo_root(&args);
+            let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(PathBuf::from);
+            let mut hints: Vec<PathBuf> = Vec::new();
+            for k in ["--dump", "--update"] {
+                if let Some(p) = opt(k) {
+                    if p.is_dir() {
+                        hints.push(p);
+                    } else if let Some(par) = p.parent() {
+                        if !par.as_os_str().is_empty() {
+                            hints.push(par.to_path_buf());
+                        }
+                    }
+                }
+            }
+            let refs: Vec<&Path> = hints.iter().map(PathBuf::as_path).collect();
+            if let Some(k) = switch::keys::discover_prod_keys(&refs, Some(&repo)) {
+                println!("{}", k.display());
+            }
+        }
         Some("sha256") if args.len() == 2 => {
             // the launcher's updater checks a downloaded release with it
             println!("{}", util::sha256_file(Path::new(&args[1])).unwrap_or_else(|e| die(format!("{}: {}", args[1], e))));

@@ -7,7 +7,7 @@
 //! Objects without a C file are deleted. Functions over OPTNONE statements get optnone; a file over the time limit is
 //! tried again with smaller thresholds, then at -O0. The code is compiled against runtime/freestanding instead of the
 //! system's C library headers (the same objects, without a libc development package: `wtbuild check-freestanding`).
-//! On Windows the objects are MinGW ones (target.rs), for game.dll.
+//! On Windows the objects are MinGW ones (target.rs), for game.dll; on macOS Mach-O ones, for game.dylib.
 
 use crate::target::{self, mtime_ns, Target};
 use crate::util::sha256_file;
@@ -28,12 +28,17 @@ const OPTNONE: usize = 5000; // statements: a bigger function gets optnone (clan
 const TIME_LIMIT: u64 = 900; // seconds for one file at -O2
 const RULES: i64 = 1; // in every stamp: raising it compiles every file again
 
-/// clang: $LLVM_ROOT/bin/clang, <repo>/deps/llvm/bin/clang, else clang on PATH
+/// clang: <repo>/deps/llvm/bin/clang (the bundled one in a release), else $LLVM_ROOT/bin/clang, else clang on PATH
 /// (clang.exe on Windows: the bundled one in a release, llvm-mingw's in a checkout)
 pub fn find_clang(repo: &Path) -> String {
+    let env = std::env::var_os("LLVM_ROOT");
+    find_clang_in(repo, env.as_deref())
+}
+
+fn find_clang_in(repo: &Path, llvm_root: Option<&std::ffi::OsStr>) -> String {
     let deps = repo.join("deps").join("llvm");
     let clang = target::exe("clang");
-    for d in [std::env::var_os("LLVM_ROOT").map(PathBuf::from), Some(deps)].into_iter().flatten() {
+    for d in [Some(deps), llvm_root.map(PathBuf::from)].into_iter().flatten() {
         if d.as_os_str().is_empty() {
             continue;
         }
@@ -43,6 +48,23 @@ pub fn find_clang(repo: &Path) -> String {
         }
     }
     which(&clang).unwrap_or(clang)
+}
+
+/// true when `clang` accepts `flags` for target `t` (e.g. `-march=x86-64-v3`, added in Clang 12)
+pub fn clang_supports(clang: &str, t: Target, flags: &[String]) -> bool {
+    if flags.is_empty() {
+        return true;
+    }
+    Command::new(clang)
+        .args(t.clang_flags())
+        .args(flags)
+        .args(["-x", "c", "-fsyntax-only", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// shutil.which
@@ -394,7 +416,8 @@ fn compile_one(c: &Cfg, name: &str, env: &dyn Fn(&mut Command)) -> (Option<i32>,
 /// the lifted code's flags after `-c OPT`, without the target's and the header folders (check-freestanding uses them
 /// too). They are hashed into every player's object stamps: a change compiles every build again
 pub fn lifted_flags(t: Target) -> Vec<String> {
-    let mut flags: Vec<String> = ["-ffp-contract=off", "-w", "-fno-strict-aliasing", "-mcx16"].map(String::from).into();
+    let mut flags: Vec<String> = ["-ffp-contract=off", "-w", "-fno-strict-aliasing"].map(String::from).into();
+    flags.extend(t.cpu());
     flags.extend(t.pic());
     flags.push(FORCE_INLINE.into());
     flags
@@ -412,12 +435,17 @@ pub fn run_step(repo: &str, clang: &str, t: Target, jobs: usize, env: &(dyn Fn(&
     let free = format!("{}/freestanding", inc); // no system headers: runtime/freestanding/README.md
     let mut flags = t.clang_flags();
     flags.extend(lifted_flags(t));
+    let level = t.cpu_level_for(clang); // in the stamps' hash with the rest: a build moved to another processor compiles again
+    if !level.is_empty() {
+        log(format!("compile: for this PC's processor ({})", level.join(" ")));
+    }
+    flags.extend(level);
     flags.extend(["-nostdlibinc", "-isystem", &free, "-I", &inc, "-I", &gen].map(String::from));
     let c = Cfg {
         target: t,
         clang: clang.to_string(),
         gen: gen.clone(),
-        obj: crate::layout::build(Path::new(repo)).join("obj"),
+        obj: t.obj_dir(Path::new(repo)),
         flags,
         inc,
     };
@@ -565,7 +593,38 @@ mod tests {
     fn lifted_flags_unchanged() {
         // these strings are in every player's _stamps.json hash
         let linux = ["-ffp-contract=off", "-w", "-fno-strict-aliasing", "-mcx16", "-fPIC", "-Dinline=inline __attribute__((always_inline))"];
-        assert_eq!(lifted_flags(Target::Linux), linux);
+        // Linux is always this PC's own processor (Target::cpu)
+        let mut here = linux;
+        here[3] = if cfg!(target_arch = "aarch64") { "-mno-outline-atomics" } else { "-mcx16" };
+        assert_eq!(lifted_flags(Target::Linux), here);
         assert_eq!(lifted_flags(Target::Windows), [&linux[..4], &linux[5..]].concat());
+        assert_eq!(lifted_flags(Target::MacOS), [&linux[..3], &linux[4..]].concat());
+    }
+
+    #[test]
+    fn find_clang_prefers_bundled_over_llvm_root() {
+        let t = std::env::temp_dir().join(format!("wtbuild_find_clang_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let repo = t.join("repo");
+        let bundled = repo.join("deps").join("llvm").join("bin").join(target::exe("clang"));
+        let env_llvm = t.join("system_llvm");
+        let env_clang = env_llvm.join("bin").join(target::exe("clang"));
+        fs::create_dir_all(env_clang.parent().unwrap()).unwrap();
+        fs::write(&env_clang, b"").unwrap();
+        assert_eq!(find_clang_in(&repo, Some(env_llvm.as_os_str())), env_clang.to_string_lossy());
+        fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        fs::write(&bundled, b"").unwrap();
+        assert_eq!(find_clang_in(&repo, Some(env_llvm.as_os_str())), bundled.to_string_lossy());
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn clang_supports_checks_target_flags() {
+        let Some(clang) = which(&target::exe("clang")) else { return };
+        let t = Target::host();
+        if cfg!(target_arch = "x86_64") {
+            assert!(clang_supports(&clang, t, &["-march=x86-64".into()]));
+            assert!(!clang_supports(&clang, t, &["-march=not-a-real-cpu-wtbuild".into()]));
+        }
     }
 }

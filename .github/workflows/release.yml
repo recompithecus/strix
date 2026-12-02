@@ -1,9 +1,10 @@
-# Builds the Witch Time launcher for Linux and Windows and publishes them as a release.
+# Builds the Witch Time launcher for Linux (x86-64 and AArch64), Windows and macOS (Apple silicon) and publishes them as a
+# release.
 #
-#   git tag v0.1.0 && git push origin v0.1.0     -> builds, then makes the v0.1.0 release with both archives attached
+#   git tag v0.1.0 && git push origin v0.1.0     -> builds, then makes the v0.1.0 release with every archive attached
 #   Actions > Release > Run workflow, or a PR    -> builds only; the archives are kept as workflow artifacts
 #
-# The archive is this repository's source (scripts, runtime, lifter, launcher screens) with:
+# The archive is the part of this repository a player's PC reads (runtime, lifter tables, launcher screens; env TRIM) with:
 #   build/witch-time, libSDL3.so.0   the launcher and the SDL3 it was built with
 #   build/wtbuild                    the build tool (tools/wtbuild: no Python needed to build the game)
 #   prebuilt/                        the runtime, built here (libwitchtime.so, witch-time-game, libwt_glslang.so with a
@@ -12,6 +13,8 @@
 #   deps/llvm/                       clang + lld (LLVM_VERSION, trimmed from LLVM's own release), which wtbuild uses:
 #                                    the game's code compiles without system headers (runtime/freestanding)
 #   licenses/                        the licences of the libraries and tools above
+#   recomplauncher.json              how RecompLauncher sets the game up and starts it (from the repository's top)
+#   AppRun, witch-time.desktop/.png  the folder as an AppDir: the same folder is also the release's AppImage (Linux)
 # Nothing derived from the game is in it: the player builds that from their own dump.
 #
 # Windows (job windows, cross-built on Ubuntu with llvm-mingw; job windows-test then runs it on Windows): a .zip with
@@ -25,6 +28,11 @@
 #                                    and llvm-mingw's compiler-rt builtins: the player's PC compiles the game's code and
 #                                    links game.dll with these alone (tools/wtbuild/src/link.rs)
 #   licenses/
+#
+# Android (job android, AArch64, Android 10+; in progress, untested on a device):
+#   WitchTime-<v>-android.apk                 the app: SDL's activity, the runtime and SDL3, FFmpeg, the shader shim
+#   WitchTime-<v>-android-prebuilt.zip        prebuilt-android/, unpacked into a Witch Time folder on a PC: what
+#                                             `wtbuild link --target android` links the player's game.so against
 name: Release
 
 on:
@@ -33,24 +41,40 @@ on:
   workflow_dispatch:
   # a pull request that changes what the archive is built from builds it too, as a check
   pull_request:
-    paths: ['launcher/**', 'runtime/**', 'tools/wtbuild/**', 'lifter/sdklift_install.txt', '.gitattributes', '.github/workflows/release.yml']
+    paths: ['launcher/**', 'runtime/**', 'tools/wtbuild/**', 'android/**', 'lifter/sdklift_install.txt', '.gitattributes', '.github/workflows/release.yml']
 
 permissions:
   contents: write
 
 env:
+  # issue 211: what a player's folder does not need (the source is the release's "Source code" archive). runtime/ stays
+  # whole: the prebuilt runtime is used only while its sources hash as built (wtbuild link.rs), and a Mac builds from them.
+  # Removed here and not by export-ignore, which would take them out of GitHub's source archives too.
+  TRIM: >-
+    .github .claude .mcp.json .gitattributes .gitignore docs scripts tests tools
+    launcher/src launcher/CMakeLists.txt launcher/macos launcher/win32 launcher/linux launcher/README.md lifter/README.md
   SDL_TAG: release-3.4.18
   FFMPEG_TAG: n7.1.5
   GLSLANG_TAG: 16.6.0
   LLVM_VERSION: 23.1.4
   LLVM_MINGW_TAG: '20260922'
   VULKAN_HEADERS_TAG: vulkan-sdk-1.4.341.0
+  OPUS_TAG: v1.5.2
   FREETYPE_TAG: VER-2-13-3
+  APPIMAGETOOL_TAG: '1.9.1'
+  APPIMAGE_RUNTIME_TAG: '20251108'
 
 jobs:
   linux:
-    # the oldest supported runner, so the binaries run on older glibc too
-    runs-on: ubuntu-22.04
+    # one archive per processor (#291: AArch64, never run on a device), each built on its own kind of runner: the oldest
+    # supported one, so the binaries run on older glibc too
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-22.04, llvm: X64 }
+          - { arch: aarch64, runner: ubuntu-22.04-arm, llvm: ARM64 }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
@@ -59,10 +83,11 @@ jobs:
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then v="$GITHUB_REF_NAME"; else v="dev-${GITHUB_SHA::7}"; fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "name=WitchTime-$v-linux-x86_64" >> "$GITHUB_OUTPUT"
+          echo "name=WitchTime-$v-linux-${{ matrix.arch }}" >> "$GITHUB_OUTPUT"
 
       - name: Packages
         run: |
+          echo 'nameserver 1.1.1.1' | sudo tee /etc/resolv.conf      # 2026-11-11: the runners' own resolver timed out on the Ubuntu mirrors' names (20 s a try); take this line out when it answers again
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ninja-build patchelf nasm libfreetype-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
@@ -76,16 +101,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: deps/llvm
-          key: llvm-${{ env.LLVM_VERSION }}-trim1
+          key: llvm-${{ env.LLVM_VERSION }}-${{ matrix.arch }}-trim1
       - name: LLVM
         if: steps.llvm.outputs.cache-hit != 'true'
         run: |
-          v="$LLVM_VERSION"; major="${v%%.*}"
+          v="$LLVM_VERSION"; major="${v%%.*}"; top="LLVM-$v-Linux-${{ matrix.llvm }}"
           mkdir -p deps/llvm
-          curl -sSfL "https://github.com/llvm/llvm-project/releases/download/llvmorg-$v/LLVM-$v-Linux-X64.tar.xz" |
-            tar -xJ --strip-components=1 -C deps/llvm --wildcards "LLVM-$v-Linux-X64/bin/clang-$major" \
-              "LLVM-$v-Linux-X64/bin/lld" "LLVM-$v-Linux-X64/lib/clang/$major/include/*" \
-              "LLVM-$v-Linux-X64/lib/clang/$major/lib/x86_64-unknown-linux-gnu/libclang_rt.builtins.a"
+          curl -sSfL "https://github.com/llvm/llvm-project/releases/download/llvmorg-$v/$top.tar.xz" |
+            tar -xJ --strip-components=1 -C deps/llvm --wildcards "$top/bin/clang-$major" \
+              "$top/bin/lld" "$top/lib/clang/$major/include/*" \
+              "$top/lib/clang/$major/lib/${{ matrix.arch }}-unknown-linux-gnu/libclang_rt.builtins.a"
           strip deps/llvm/bin/clang-$major deps/llvm/bin/lld
           ln -s clang-$major deps/llvm/bin/clang
           ln -s clang-$major deps/llvm/bin/clang++
@@ -111,7 +136,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/ffmpeg
-          key: ffmpeg-${{ env.FFMPEG_TAG }}-ubuntu-22.04-1
+          key: ffmpeg-${{ env.FFMPEG_TAG }}-${{ matrix.runner }}-1
       - name: FFmpeg
         if: steps.ffmpeg.outputs.cache-hit != 'true'
         run: |
@@ -132,7 +157,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/glslang
-          key: glslang-${{ env.GLSLANG_TAG }}-ubuntu-22.04-1
+          key: glslang-${{ env.GLSLANG_TAG }}-${{ matrix.runner }}-1
       - name: glslang
         if: steps.glslang.outputs.cache-hit != 'true'
         run: |
@@ -173,7 +198,7 @@ jobs:
           export CPATH="$RUNNER_TEMP/sdl3/include:$RUNNER_TEMP/ffmpeg/include:$RUNNER_TEMP/vulkan-headers/include:$RUNNER_TEMP/glslang/include"
           export LIBRARY_PATH="$RUNNER_TEMP/sdl3/lib:$RUNNER_TEMP/ffmpeg/lib"
           export WTBUILD_GLSLANG_LIBS="-Wl,--start-group $(echo "$RUNNER_TEMP"/glslang/lib/*.a) -Wl,--end-group -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -lm -lpthread -Wl,--exclude-libs,ALL"
-          tools/wtbuild/target/release/wtbuild runtime --out prebuilt
+          WT_VERSION="${{ steps.version.outputs.version }}" tools/wtbuild/target/release/wtbuild runtime --out prebuilt
           strip prebuilt/libwt_glslang.so
           readelf -d prebuilt/libwitchtime.so | grep -E 'NEEDED|RUNPATH'
           ls -la prebuilt
@@ -187,7 +212,8 @@ jobs:
           name="${{ steps.version.outputs.name }}"
           mkdir -p "dist/$name/build" "dist/$name/deps" "dist/$name/licenses"
           git archive HEAD | tar -x -C "dist/$name"
-          rm -rf "dist/$name/.github"
+          (cd "dist/$name" && rm -rf $TRIM)
+          test -f "dist/$name/recomplauncher.json"    # RecompLauncher reads it at the archive's top, beside witch-time
           cp build/witch-time "dist/$name/build/"
           cp tools/wtbuild/target/release/wtbuild "dist/$name/build/"
           cp -L "$RUNNER_TEMP/sdl3/lib/libSDL3.so.0" "dist/$name/build/"
@@ -199,9 +225,35 @@ jobs:
           cp "$RUNNER_TEMP/glslang/LICENSE.txt" "dist/$name/licenses/glslang.txt"
           cp deps/llvm/LICENSE.TXT "dist/$name/licenses/LLVM.txt"
           ln -s build/witch-time "dist/$name/witch-time"
+          # what makes the folder an AppDir too (the AppImage step), in the tarball as well, so both are the same folder
+          cp launcher/linux/AppRun launcher/linux/witch-time.desktop "dist/$name/"
+          cp launcher/ui/img/icon.png "dist/$name/witch-time.png"
           LD_LIBRARY_PATH= ldd "dist/$name/build/witch-time" | tee /dev/stderr | grep -q "dist/$name/build/libSDL3.so.0"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          ls -la dist
+
+      # the same folder as one file, for RecompLauncher (which unpacks it at install and plays it from that folder,
+      # recomplauncher.json at its top) and players who keep one file: run as one file it copies itself into a WitchTime
+      # folder beside it and starts from there, as Witch Time builds the game into its own folder (launcher/linux/AppRun)
+      - name: AppImage
+        run: |
+          arch="${{ matrix.arch }}"
+          name="${{ steps.version.outputs.name }}"
+          app="WitchTime-${{ steps.version.outputs.version }}-$arch.AppImage"   # no "linux" in it: every AppImage is (the AppImage catalog's rule)
+          curl -sSfL -o "$RUNNER_TEMP/appimagetool" "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL_TAG/appimagetool-$arch.AppImage"
+          curl -sSfL -o "$RUNNER_TEMP/runtime-$arch" "https://github.com/AppImage/type2-runtime/releases/download/$APPIMAGE_RUNTIME_TAG/runtime-$arch"
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          ARCH="$arch" APPIMAGE_EXTRACT_AND_RUN=1 "$RUNNER_TEMP/appimagetool" --no-appstream --comp zstd \
+            --runtime-file "$RUNNER_TEMP/runtime-$arch" "dist/$name" "dist/$app"
+          # unpacked as RecompLauncher does, elsewhere: the files, their modes and the links inside it are all there
+          (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/dist/$app" --appimage-extract >/dev/null)
+          x="$RUNNER_TEMP/squashfs-root"
+          diff <(cd "dist/$name" && find . ! -name .DirIcon | sort) <(cd "$x" && find . ! -name .DirIcon | sort)
+          test -f "$x/recomplauncher.json" && test -x "$x/AppRun" && test -x "$x/build/witch-time" && test -x "$x/build/wtbuild"
+          test -x "$x/deps/llvm/bin/clang" && "$x/deps/llvm/bin/clang" --version
+          LD_LIBRARY_PATH= ldd "$x/build/witch-time" | grep -q "$x/build/libSDL3.so.0"
+          (cd dist && sha256sum "$app" > "$app.sha256")
           ls -la dist
 
       - uses: actions/upload-artifact@v4
@@ -209,6 +261,7 @@ jobs:
           name: ${{ steps.version.outputs.name }}
           path: |
             dist/*.tar.gz
+            dist/*.AppImage
             dist/*.sha256
 
       - name: Release
@@ -219,7 +272,141 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
+            dist/*.AppImage
+
+  android:
+    runs-on: ubuntu-24.04
+    env:
+      # r29: clang 21 (r28's clang 19 has no #embed, which runtime/pcmenu.c uses)
+      NDK_VERSION: r29
+      # the Vulkan driver for Adreno (android/build_deps.sh). A newer one: test it in a fight on a phone first
+      TURNIP_TAG: v26.0.0-rc08
+      TURNIP_ZIP: Turnip_v26.0.0_R8.zip
+      TURNIP_SHA256: e634db0f929e2205e95511c769071817d0390180ec72c8e690bc76375e813715
+      ADRENOTOOLS_COMMIT: 8fae8ce254dfc1344527e05301e43f37dea2df80
+      GRADLE_VERSION: 8.14.3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then v="$GITHUB_REF_NAME"; else v="dev-${GITHUB_SHA::7}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "name=WitchTime-$v-android" >> "$GITHUB_OUTPUT"
+
+      - name: Packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+
+      - name: NDK cache
+        id: ndk
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/android-ndk-${{ env.NDK_VERSION }}
+          key: ndk-${{ env.NDK_VERSION }}
+      - name: NDK
+        if: steps.ndk.outputs.cache-hit != 'true'
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/ndk.zip" "https://dl.google.com/android/repository/android-ndk-$NDK_VERSION-linux.zip"
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+          rm "$RUNNER_TEMP/ndk.zip"
+
+      # SDL3, FFmpeg, glslang and the Vulkan headers for Android, at the tags of the other jobs
+      - name: Android libraries cache
+        id: deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/deps/sdl3
+            ${{ runner.temp }}/deps/sdl-java
+            ${{ runner.temp }}/deps/ffmpeg
+            ${{ runner.temp }}/deps/glslang
+            ${{ runner.temp }}/deps/vulkan-headers
+            ${{ runner.temp }}/deps/opus
+            ${{ runner.temp }}/deps/turnip
+          key: android-deps-${{ env.TURNIP_SHA256 }}-${{ env.ADRENOTOOLS_COMMIT }}-${{ env.NDK_VERSION }}-${{ env.SDL_TAG }}-${{ env.FFMPEG_TAG }}-${{ env.GLSLANG_TAG }}-${{ env.VULKAN_HEADERS_TAG }}-${{ env.OPUS_TAG }}-${{ hashFiles('android/build_deps.sh') }}
+      - name: Android libraries
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: sh android/build_deps.sh "$RUNNER_TEMP/android-ndk-$NDK_VERSION" "$RUNNER_TEMP/deps"
+
+      - name: wtbuild
+        run: cargo build --release --locked --manifest-path tools/wtbuild/Cargo.toml
+
+      # the runtime, with the NDK's clang; SDL3 and FFmpeg are copied in first (the link finds them there), libopus to
+      # ship it with the app
+      - name: Runtime
+        run: |
+          d="$RUNNER_TEMP/deps" tc="$RUNNER_TEMP/android-ndk-$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64"
+          s="$tc/sysroot/usr/lib/aarch64-linux-android"
+          mkdir -p prebuilt-android
+          cp "$d/sdl3/lib/libSDL3.so" "$d"/ffmpeg/lib/*.so prebuilt-android/
+          cp -L "$d/opus/lib/libopus.so" prebuilt-android/
+          export LLVM_ROOT="$tc"
+          export CPATH="$d/sdl3/include:$d/ffmpeg/include:$d/vulkan-headers/include:$d/glslang/include"
+          export WTBUILD_GLSLANG_LIBS="-Wl,--start-group $(echo "$d"/glslang/lib/*.a) -Wl,--end-group $s/libc++_static.a $s/libc++abi.a -Wl,--exclude-libs,ALL"
+          tools/wtbuild/target/release/wtbuild runtime --target android --out prebuilt-android
+          "$tc/bin/llvm-strip" prebuilt-android/libwt_glslang.so
+          "$tc/bin/llvm-readelf" -d prebuilt-android/libwitchtime.so | grep -E 'NEEDED|SONAME'
+          ls -la prebuilt-android
+
+      # wtbuild for the phone itself: the app runs it at its first start (SetupActivity.java, `wtbuild phone`) to make the
+      # game ready from the player's dump. An executable named as a library, so that Android unpacks it where it may run
+      - name: wtbuild for Android
+        run: |
+          tc="$RUNNER_TEMP/android-ndk-$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64"
+          rustup target add aarch64-linux-android
+          CC_aarch64_linux_android="$tc/bin/aarch64-linux-android29-clang" AR_aarch64_linux_android="$tc/bin/llvm-ar" \
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$tc/bin/aarch64-linux-android29-clang" \
+            cargo build --release --locked --manifest-path tools/wtbuild/Cargo.toml --target aarch64-linux-android
+          cp tools/wtbuild/target/aarch64-linux-android/release/wtbuild prebuilt-android/libwtbuild.so
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: App
+        run: |
+          gradle -p android --no-daemon assembleRelease -Pwitchtime.deps="$RUNNER_TEMP/deps" \
+            -Pwitchtime.prebuilt="$PWD/prebuilt-android" -Pwitchtime.version="${{ steps.version.outputs.version }}"
+
+      - name: Package
+        run: |
+          name="${{ steps.version.outputs.name }}"
+          d="$RUNNER_TEMP/deps"
+          mkdir -p dist "dist/$name-prebuilt/licenses"
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/$name.apk"
+          cp -a prebuilt-android "dist/$name-prebuilt/prebuilt-android"
+          cp "dist/$name.apk" "dist/$name-prebuilt/prebuilt-android/"   # `wtbuild android` puts it beside the files it lays out
+          cp "$d/sdl3/LICENSE.txt" "dist/$name-prebuilt/licenses/SDL3.txt"
+          cp "$d/ffmpeg/COPYING.LGPLv2.1" "dist/$name-prebuilt/licenses/FFmpeg-LGPL-2.1.txt"
+          cp "$d/glslang/LICENSE.txt" "dist/$name-prebuilt/licenses/glslang.txt"
+          cp "$d/opus/COPYING" "dist/$name-prebuilt/licenses/Opus.txt"
+          cp "$d/turnip/libadrenotools-LICENSE.txt" "dist/$name-prebuilt/licenses/libadrenotools.txt"
+          cp android/Mesa-LICENSE.txt "dist/$name-prebuilt/licenses/Mesa.txt"
+          (cd "dist/$name-prebuilt" && zip -qr "../$name-prebuilt.zip" .)
+          (cd dist && sha256sum "$name.apk" "$name-prebuilt.zip" > "$name.sha256")
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.name }}
+          path: |
+            dist/*.apk
+            dist/*.zip
             dist/*.sha256
+
+      - name: Release
+        if: false   # Android isn't announced yet: the APK stays a run artifact; back to github.ref_type == 'tag' when it is
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Witch Time ${{ steps.version.outputs.version }}
+          files: |
+            dist/*.apk
+            dist/*.zip
 
   windows:
     runs-on: ubuntu-24.04
@@ -235,6 +422,7 @@ jobs:
 
       - name: Packages
         run: |
+          echo 'nameserver 1.1.1.1' | sudo tee /etc/resolv.conf      # 2026-11-11: the runners' own resolver timed out on the Ubuntu mirrors' names (20 s a try); take this line out when it answers again
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ninja-build nasm zip
 
@@ -358,9 +546,10 @@ jobs:
           cargo build --release --locked --manifest-path tools/wtbuild/Cargo.toml
           # intel_tex_2 packs its encoder for MSVC only: the same archives under the names it asks for on this target, the
           # C++ half of its ASTC encoder and MSVC's libraries empty (only BC7 is called; msvc_shim in src/texpack.rs)
+          # (-MT or -MD by whether the Rust on the runner reports crt-static to build scripts: it stopped on 2026-11-18)
           ispc="$(ls -d ~/.cargo/registry/src/*/intel_tex_2-*/src/ispc)"; libs="$RUNNER_TEMP/ispc-gnullvm"; mkdir -p "$libs"
           for k in kernel kernel_astc; do cp "$ispc/${k}x86_64-pc-windows-msvc.lib" "$libs/lib${k}x86_64-pc-windows-gnullvm.a"; done
-          for e in ispc_texcomp_astcx86_64-pc-windows-gnullvm-MT LIBCMT OLDNAMES libcpmt; do llvm-ar rcs "$libs/lib$e.a"; done
+          for e in ispc_texcomp_astcx86_64-pc-windows-gnullvm-MT ispc_texcomp_astcx86_64-pc-windows-gnullvm-MD LIBCMT OLDNAMES libcpmt; do llvm-ar rcs "$libs/lib$e.a"; done
           export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="-C target-feature=+crt-static -L native=$libs"
           cargo build --release --locked --manifest-path tools/wtbuild/Cargo.toml --target x86_64-pc-windows-gnullvm
 
@@ -396,7 +585,7 @@ jobs:
           export CPATH="$RUNNER_TEMP/sdl3/include:$RUNNER_TEMP/ffmpeg/include:$RUNNER_TEMP/vulkan-headers/include:$RUNNER_TEMP/glslang/include"
           export LIBRARY_PATH="$RUNNER_TEMP/sdl3/lib:$RUNNER_TEMP/ffmpeg/lib"
           export WTBUILD_GLSLANG_LIBS="$(echo "$RUNNER_TEMP"/glslang/lib/*.a) -static -lc++"
-          tools/wtbuild/target/release/wtbuild runtime --out prebuilt --target windows
+          WT_VERSION="${{ steps.version.outputs.version }}" tools/wtbuild/target/release/wtbuild runtime --out prebuilt --target windows
           llvm-strip prebuilt/wt_glslang.dll
           llvm-readobj --coff-imports prebuilt/witch-time-game.exe | grep 'Name:' | sort -u
           ls -la prebuilt
@@ -407,7 +596,8 @@ jobs:
           p="dist/$name"
           mkdir -p "$p/build" "$p/deps" "$p/licenses"
           git archive HEAD | tar -x -C "$p"
-          rm -rf "$p/.github"
+          (cd "$p" && rm -rf $TRIM)
+          test -f "$p/recomplauncher.json"            # RecompLauncher reads it at the archive's top, beside witch-time.exe
           cp witch-time.exe "$p/"
           cp build/witch-time.exe "$RUNNER_TEMP/sdl3/bin/SDL3.dll" "$p/build/"
           cp tools/wtbuild/target/x86_64-pc-windows-gnullvm/release/wtbuild.exe "$p/build/"
@@ -462,6 +652,7 @@ jobs:
           name="${{ steps.version.outputs.name }}"
           (cd dist && sha256sum -c "$name.zip.sha256" && unzip -q "$name.zip")
           p="$PWD/dist/$name"
+          mkdir -p "$p/tools/wtbuild" && cp -r tools/wtbuild/testdata "$p/tools/wtbuild/"  # the smoke test's stand-in modules, not shipped
           "$p/build/wtbuild.exe" smoke --repo "$p" --prebuilt "$p/prebuilt" --lib "$p/build/SDL3.dll"
 
       - name: Release
@@ -470,6 +661,73 @@ jobs:
         with:
           name: Witch Time ${{ steps.version.outputs.version }}
           generate_release_notes: true
-          files: |
-            dist/*.zip
-            dist/*.sha256
+          files: dist/*.zip
+
+  # macOS (experimental, Apple silicon): the launcher, its bundle and the build tool, attached to the release as
+  # WitchTime-<tag>-macos-arm64.tar.gz (the name the launcher on a Mac looks for). No prebuilt/ and no deps/llvm: the player's Mac builds the runtime
+  # too, with Apple's Command Line Tools against its own Homebrew libraries (README, "Build (macOS)"; Homebrew's FFmpeg is a
+  # GPL build with versioned names, so it is neither shipped nor linked against here for the player).
+  macos:
+    # the oldest Apple silicon runner, so the programs start on older macOS too
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then v="$GITHUB_REF_NAME"; else v="dev-${GITHUB_SHA::7}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "name=WitchTime-$v-macos-arm64" >> "$GITHUB_OUTPUT"
+
+      - name: Packages
+        run: brew install ninja freetype sdl3 molten-vk vulkan-loader vulkan-headers glslang spirv-tools ffmpeg
+
+      - name: wtbuild
+        run: |
+          cargo build --release --locked --manifest-path tools/wtbuild/Cargo.toml
+          cargo test --release --locked --manifest-path tools/wtbuild/Cargo.toml
+
+      # build/witch-time and build/Witch Time.app (launcher/macos/make_app.sh)
+      - name: Launcher
+        run: |
+          cmake -S launcher -B build/launcher -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DWT_VERSION="${{ steps.version.outputs.version }}"
+          cmake --build build/launcher
+          otool -L build/witch-time
+          codesign --verify --verbose "build/Witch Time.app"
+
+      # nothing is stripped: that would break the ad hoc signatures, without which Apple silicon starts no program
+      - name: Package
+        run: |
+          name="${{ steps.version.outputs.name }}"
+          mkdir -p "dist/$name/build" "dist/$name/licenses"
+          git archive HEAD | tar -x -C "dist/$name"
+          (cd "dist/$name" && rm -rf $TRIM)
+          cp build/witch-time tools/wtbuild/target/release/wtbuild "dist/$name/build/"
+          cp -R "build/Witch Time.app" "dist/$name/build/"
+          cp build/launcher/_deps/rmlui-src/LICENSE.txt "dist/$name/licenses/RmlUi.txt"
+          ln -s build/witch-time "dist/$name/witch-time"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          ls -la dist
+
+      # the archive as a player unpacks it: the runtime and game.dylib from stand-in modules, built there with Apple's
+      # clang against Homebrew's libraries, run until the image is mapped
+      - name: Smoke test of the link step
+        run: |
+          p="$PWD/dist/${{ steps.version.outputs.name }}"
+          mkdir -p "$p/tools/wtbuild" && cp -r tools/wtbuild/testdata "$p/tools/wtbuild/"  # the stand-in modules, not shipped (the archive is already made)
+          "$p/build/wtbuild" smoke --repo "$p"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.name }}
+          path: dist/*.tar.gz
+
+      - name: Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Witch Time ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          files: dist/*.tar.gz

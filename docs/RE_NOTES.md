@@ -326,7 +326,7 @@ the page's count and the cursor of the category, screen + 0x40e0 + 4 * category)
 position, up to 24 before the next object (screen + 0x3238). The cursor wrap (0x7100a31fe8) and the list build
 (0x7100a32430) take the page's count as an immediate (Camera 9, Sound 5, Screen Display 7; Controller from + 0x40dc).
 
-**The tab strip** (why a fifth tab was not made): screen + 0x130 is the layout object (vtable 0x7101c31d80); in it, at
+**The tab strip** (why there is no fifth category): screen + 0x130 is the layout object (vtable 0x7101c31d80); in it, at
 screen + 0x1d0, the tab strip (vtable 0x7101c31f30, constructor 0x7100aa4c64), which loads `option0011.uid` ("option",
 0x11: four anchors at x = -250, -80, 80, 250, the L / R icons at +-380) and embeds four tab objects of 0xb0 bytes
 (screen + 0x270, 0x320, 0x3d0, 0x480; vtable 0x7101c320e0, each an `option0012.uid`) that it attaches to the anchors 3..6.
@@ -334,6 +334,28 @@ Its methods (ready 0x7100aa5118, draw 0x7100aa519c, attach 0x7100aa5240, select 
 four. The screen sets the four labels (0x7100aa6148, MENU_OPTION_CATEGORY_001-004) and the selected tab at entry
 (0x7100a305b0: (category + 4) mod 4 by `& ~3`); L / R move the category with the same arithmetic (7 places in all) and
 every per-category choice (row table, count, Controller's own table) is a 4-case jump table (about 17 in the screen's code).
+
+**The fifth tab** (2026-11-10, "PC Settings"; `runtime/game_shim_eh.c` `h_tabs_select`, `runtime/options_row.c` `strip_method`).
+The game keeps its four categories; the fifth tab is category 3 with another row list.
+- A tab is not a layout of its own: element 3..6 of `option0011.uid` each name the sub-layout ("option", 0x12), and a tab
+  object binds itself to one by its number (tab method +0xb0 = 0x7100abbc00 -> 0x7100c14b44). Once bound, the layout
+  updates and draws it. So a fifth tab needs an eighth element.
+- UID, as the set-up reads it (0x7100c10c14, 0x7100c117dc): elements of 0x1b4 bytes at header +0x0c (x, y at +0, +4, parent
+  element at +0x44, number at +0x48, offset of the sub-layout's name at +0x1a4); at header +0x10 a table `{u32 number, u32
+  element}` sorted by number (count at +0x04), numbers 1..0x63. Everything is reached through the header's offsets, so a
+  copy of the file with both tables again at its end, one entry longer, is a valid file. The file comes from 0x7100c0f6d0
+  (group, number; one caller), which is where the copy is handed out, only for the known file (FNV-1a of its 4636 bytes).
+- The strip (0x3a0 bytes with its four tabs of 0xb0 at +0xa0) names the four one by one in its methods: +0x28 init,
+  +0x30 end, +0x38 show (the tabs come in one after the other: tab +0xa4 = its place), +0x40 hide, +0xb8 loaded (binds
+  the tabs to 3..6), +0xc0 release. Constructor 0x7100aa4c64 and destructor 0x7100aa4de4 are called directly. A tab is
+  made by the widget constructor 0x7100b27ea4 plus constants.
+- Select 0x7100aa5718 (strip, tab, at once) has 7 callers, all in the screen, each just after storing the category and
+  before reading it again: the override counts five positions there and stores 3 for 3 and 4. The screen opens at
+  Controller with every cursor at the top (0x7100a2f938). The list build 0x7100a32390 (5 direct callers) may come some
+  frames after the select, so the row list is swapped there, not at the select.
+- Checked on Linux (RADV) from the title's Options with scripted keys: L / R round both ways, the cursor of each page kept,
+  the panel row, leaving and coming back, and four tabs as before without the rows' text. Not run: the pause menu's
+  Options, other languages (longer names at 160 apart), wider aspect ratios, Windows.
 
 **Glyphs**: messmenu.mcd has no 0 and 5-9 in any language (its texts use 1-4 only); messcore.mcd has all digits in 11 of
 the 13 files (font 7, or the CJK font in cn / tw / kr). nl and pt messcore are stubs (40 / 44 symbols; CORE_SETTING_003
@@ -440,3 +462,79 @@ blurred and darkened at the edges. 0x7100b22610 (chapter) -> the name: `p`, `c01
 (Phenomenal Remnant), `witch01` .. `03`, `golem`, `rodin`; the side chapters and chapter 0 get `all`, an empty purple background.
 
 A local build's `build/gen_eh` older than PR 94 has no call to `h_rebind_pads`: it links, and `game_presence` never moves. Lift again.
+
+## 11. No debug menu; phases, objects and effects by hand (2026-11-14; the debug commands)
+
+**The game ships no debug menu.** main's strings (122,118 of four characters or more) have none of a debug or stage-select menu, a
+cheat or a developer screen: every "debug" is NVN's or gRPC's, the one "test" of the game is the sub-phase name `Golem_test_000`.
+What follows is what `runtime/game_shim_eh.c` `debug_tick` calls instead (`WT_DEBUG=<file>`, docs/STATUS.md "Debug commands").
+
+**Phases.** Three records of 0x54 bytes: the current phase 0x7104d72f0c (section 10), the one before 0x7104d72f60, the one asked for
+0x7104d73008; 0x71008481fc moves asked -> current. A phase is asked for with 0x710066f464 (x0 the flow object 0x71024c2220, w1 the
+phase number, x2 the sub-phase's name, w3 0, w4 0, w5 -1 = a fade of its own): about 70 callers, among them the title, the chapter select
+(0xc20 `pc20_ChapterSelect`), the results (0xc60 `pc60_ChapterResult`) and the training room (0x9a0 `p9a0_training`). main holds
+about 500 sub-phase names as strings (`p120_ShibuyaScramble`); the rest are in each phase's `PhaseInfo.bxm`.
+
+**Objects.** A number is category << 16 | number, the categories from the table at 0x7101bfe388: 1 pl, 2 em, 3 wp, 4 et, 5 ef, 6 es,
+7 it, 9 sc, 0xa um, 0xc bg, 0xd bm, 0xe bh, 0xf ba (`em/em0010.dat` is 0x20010). The classes: 1694 rows of {u32 object, constructor,
+kind, name} at 0x7101bb7338, then four rows by category for the objects without one (0x71005bea0c). The files: 0x710081bca8 (x0
+0x7104d728f0, w1 object, 0, 0, w4 -1, 0) asks for an object's, 0x710081baf4 (x0, w1, 0) says 1 once they are loaded, 0x710081c48c lets
+go. The object: 0x71006421c8 (x0 the scene 0x71024c1dc0, x1 a name, w2 object, x3 0; 925 callers) -> an entity, the object at
+entity + 0x60 and the entity at object + 0x12e0; an object's position is four floats at + 0x50. 0x710074d490 (0, 0) -> the player's
+object. An enemy made this way takes part in the fight (it attacks, it can be hit) but belongs to no verse.
+
+**Effects** are numbered inside `effect/<object>.eff`, the file of the object that owns them, plus one file every scene has.
+0x7100b90954 (x0) fills a parameter block with the defaults (the game's are 0x130 bytes on the stack: + 0x20 where the handle goes,
++ 0x30 a scale, + 0x40 a 4x4, + 0x70 its place, + 0xa4 / + 0xa8 the entities it hangs on), 0x7100b8fd44 (x0, x1 entity, w2 0xff)
+adds an entity, and 0x7100b8f970 (x0 {u32 kind, u32 object}, w1 number, x2 a 4x4 scale, x3 the block) plays it and returns 0 when
+there is no such effect: kind 1 with object 0 is the common file, kind 2 an object's file, which must be loaded. 0x7100b90040
+(object, number, block; 637 callers) is the same for an object's own file. Seen played in a training-room fight: 599, 55, 741 and
+1 of the common file, 1, 12, 13, 60, 500 and 501 of `wp1090`.
+
+## 12. Achievements (Recomp Achievements)
+
+`runtime/achievements.c` and `runtime/game_shim_eh.c` expose Witch Time's achievement set (see [ACHIEVEMENTS.md](ACHIEVEMENTS.md))
+to [Recomp Achievements](https://github.com/elripalda/RecompAchievements) over `RL_SESSION`.
+
+- **Chapter completion, awards, secret bosses & Witch Trials (ids `1 .. 44`, `47 .. 50`)**:
+  - `0x7101853904` lists the **19 story chapters** (`0x01 .. 0x13`, Prologue, Chapters 1–14, Side Chapters 1–4) plus aggregate sentinel
+    `0x15`; `0x7101853954` lists the 14 Phenomenal Remnants (`0x100 .. 0x10d`), Golem (`0x1000000`, `Extra: The Artifact Unleashed`),
+    Witch Trials 1–3 (`0x100000 .. 0x100002`), and Rodin (`0x10000000`, `Devil's Duel`).
+  - `f_7100b29be0(diff, chapter, out_rec[10], out_ok)` queries whether a chapter (normal, side, or extra chapter, with CRC validation) is cleared
+    on `diff` (`0` Casual, `1` Standard, `2` Expert, `3` ∞ Climax; Witch Trials 1/2/3 force `1`/`2`/`3` and Rodin forces `3`) and writes the best award to `out_rec[3]`:
+    `0` Casual clear, `1` Stone, `2` Bronze, `3` Silver, `4` Gold, `5` Platinum, `6` Pure Platinum (`7` = unplayed).
+  - `f_7100b2a6c0` (normal & extra chapters) and `f_7100b2c740` (side chapters) commit a finished chapter's record and medal to `save_obj`
+    (`HOST_OVERRIDES` -> `h_chapter_record_save`, `h_side_chapter_record_save`).
+- **Weapons & Infernal Demons (ids `45 .. 46`)**:
+  - `*(uint32_t *)(save_obj + 6492)` (`f_7100b2cf30` / `f_7100b2cf90`, `HOST_OVERRIDES` -> `h_weapon_unlock`) holds owned weapons MSB-first
+    (`0x80000000u >> id`): IDs `0..11` + `14` (`0xfff20000u`, 13 base-game Bayonetta 3 weapons); IDs `12` & `13` are Bayonetta 1/2 save-data bonuses.
+  - `*(uint32_t *)(save_obj + 6496)` (`f_7100b2d030` / `f_7100b2d050`, `HOST_OVERRIDES` -> `h_demon_unlock`) holds owned Infernal Demons MSB-first
+    (`0x80000000u >> id`): IDs `0..11` (`0xfff00000u`, all 12 Infernal Demons).
+- **Save loads**: `SAVE:/SlotData_%d.dat` reads in `runtime/nnfs.c` trigger `achievements_save_loaded()`, starting a 180-frame grace
+  window. The list is an `events` list (docs/achievements.json), and an event has no `earlier` flag: progress read from a save is
+  fired right after `save_loaded` (sent once more when it is found outside the window), which the launcher keeps as Casual.
+- **Game-internal Bewitchments (RE reference; not currently exposed as Recomp Achievements)**:
+  - Bayonetta 3 ships 137 internal Bewitchments (game ids `0 .. 136`, sentinel `137` / `0x89`).
+  - Save bitfield: global save object at GOT `0x710249c4f0` (`0x7104e544f0`), 5-entry offset table at GOT `0x71024aa970`
+    (`0x71018539a0`), bit `id` at `*(uint32_t *)(save_obj + off_tab[id >> 5] + 0x20e0)` bit `(id & 31)` (`0x7104e7816c .. 0x7104e7817f`).
+  - `f_7100b2c6d0(id)` tests the bit, `f_7100b2c700(id)` sets it (138 call sites in `c_0096.c`), `f_7100b21320(id)` returns the
+    `COP_ACHIEVEMENT_DETAIL_*` text hash in bank `0x1f` (`f_7100976870`), `f_7100b21340(out[5], chapter)` maps chapters to Bewitchment ids,
+    and `f_7100b212c0(id)` returns icon index `0 .. 5`.
+
+## 13. Training room and enemy HP (`p9a0_training`, issue #214)
+
+- **Sub-phase identification**: phase `0x9a0` is shared by Gates of Hell (`p9a0_shop`, hash `0x12fe1475`), the Chapter 1
+  opening (`p9a0_ch01_start`, `0x0a340766`), the training room (`p9a0_training`, `0x58722612`), and the Rodin fight
+  (`p9a0_DemonRodin_Battle`, `0x7a507082`). The current phase and sub-phase hash (`crc32(lower(name)) & 0x7fffffff`,
+  `0x7100c1f9d0`) live at `0x7104d72f0c` (`+0x00` phase, `+0x04` hash).
+- **Training room task (`0x7100912604`)**: cycles enemy mode between None (`0`), Stratus (`em2000`, `0x22000`, mode `1`),
+  and Floccus (`em2050`, `0x22050`, mode `2`). When switching away from an enemy it calls `vtable[+0x328]` (`0x7100069c18`),
+  which sets `[em + 0x23830] = 1` and `[em + 0x160a0] |= 0x8000` (and `vtable[+0x338]` `0x7100069c40` sets `[em + 0x23834] = 1`)
+  so `0x71000af3d8` despawns it cleanly.
+- **`EmBase` HP & floor**: `EmBase` inherits from `Behavior` (`vtable[+0xf8]` returns `TypeInfo*`; `EmBase::TypeInfo` is
+  at GOT `0x710249c3c8` -> `0x71024b9e40`, walked via `parent` pointer at `+0`). Live entities are in the scene linked list
+  at `0x71024c1dc0` (`+0x70` head, `+0x78` end; node `+0` entity, `+0x10` next; entity `+0x2c` flags bits `0..1` = dead/destroying,
+  `+0x60` `Behavior*`). `EmBase` fields: `+0x16b0` (`s32` hp), `+0x16b4` (`s32` max_hp), `+0xddc8` (`s32` min_hp floor,
+  honored by `EmBase::applyDamage` `0x71000d0750`, `EmBase::subHp` `0x7100083618`, and `0x71000d3da4`).
+  `runtime/training_mod.h` + `game_shim_eh.c` (`training_inf_hp_tick`) keeps `min_hp >= max_hp / 2` and refills `hp = max_hp`
+  every frame in `p9a0_training` while clearing `min_hp` on forced despawn.

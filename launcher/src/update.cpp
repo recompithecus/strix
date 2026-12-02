@@ -1,6 +1,8 @@
 #include "update.h"
 #include "platform.h"
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <thread>
@@ -19,6 +21,10 @@ namespace {
 const char* const LATEST = "https://api.github.com/repos/Zexyen/Witch-Time/releases/latest";
 #ifdef _WIN32
 const char* const ASSET = "-windows-x86_64.zip";
+#elif defined(__APPLE__)
+const char* const ASSET = "-macos-arm64.tar.gz";
+#elif defined(__aarch64__)
+const char* const ASSET = "-linux-aarch64.tar.gz";
 #else
 const char* const ASSET = "-linux-x86_64.tar.gz";
 #endif
@@ -44,7 +50,13 @@ void set(State st, const std::string& message)
 fs::path to_path(const std::string& s)
 {
 #ifdef _WIN32
-	return fs::path(widen(s));
+	// as \\?\C:\...: Windows then takes paths over 260 characters, which an update in a long folder reaches (#224).
+	// That form is taken as it is written, so it is made whole first ('\' only, no ".."); a network path stays as it was
+	std::wstring w = widen(s), full(32768, L'\0');
+	DWORD n = GetFullPathNameW(w.c_str(), DWORD(full.size()), full.data(), nullptr);
+	if (n > 2 && n < full.size() && full[1] == L':')
+		w = L"\\\\?\\" + full.substr(0, n);
+	return fs::path(w);
 #else
 	return fs::path(s);
 #endif
@@ -124,9 +136,14 @@ void run_update(Paths paths, std::string tag, std::string url, std::string sha25
 	if (code)
 		return set(State::failed, "Download failed: " + (out.empty() ? "is curl installed?" : out));
 	set(State::working, "Checking " + tag + "...");
-	std::string got = run_capture({paths.build + "/wtbuild" WT_EXE, "sha256", archive}, paths.build, &code).substr(0, 64);
-	if (code || got != sha256)
-		return set(State::failed, "The download is damaged (checksum mismatch); try again");
+	std::string got = run_capture({paths.build + "/wtbuild" WT_EXE, "sha256", archive}, paths.build, &code);
+	got.erase(got.find_last_not_of("\r\n") + 1);
+	if (size_t at = got.find(archive + ": "); at != std::string::npos)
+		got.erase(at, archive.size() + 2);    // wtbuild names the file first, and the band has room for the reason only
+	if (code)    // #248: not a damaged download: the file could not be read, or wtbuild did not run
+		return set(State::failed, "Cannot check the download: " + (got.empty() ? "build/wtbuild" WT_EXE " did not start" : got));
+	if (got.substr(0, 64) != sha256)    // the size tells a cut or replaced download (a few KB) from changed bytes
+		return set(State::failed, "The download is damaged (checksum mismatch, " + std::to_string(fs::file_size(to_path(archive), ec)) + " bytes); try again");
 	set(State::working, "Unpacking " + tag + "...");
 	out = run_capture({"tar", "-xf", archive, "-C", dir + "/new"}, paths.build, &code);
 	if (code)
@@ -152,6 +169,15 @@ void check(const Paths& paths)
 	fs::remove_all(to_path(paths.build + "/update"), ec);    // what the last update replaced (fails harmlessly if busy)
 	const long long mine = version_number(WT_VERSION);
 	if (mine < 0)
+		return;
+	// issue 211: what releases up to v0.10.2 shipped and a player's PC never reads (release.yml, env TRIM, which keeps it
+	// out of newer archives); an update unpacks over the folder and removes nothing. Never in a checkout (.git).
+	if (!fs::exists(to_path(paths.repo + "/.git"), ec))
+		for (const char* gone : {".claude", ".mcp.json", ".gitattributes", ".gitignore", "docs", "scripts/ghidra", "tests", "tools", "launcher/src",
+		                         "launcher/CMakeLists.txt", "launcher/macos", "launcher/win32", "launcher/README.md", "lifter/README.md"})
+			fs::remove_all(to_path(paths.repo + "/" + gone), ec);
+	// started by RecompLauncher: it installs this game's releases itself, and two updaters on one folder fight
+	if (const char* rl = std::getenv("RECOMPLAUNCHER"); rl && !std::strcmp(rl, "1"))
 		return;
 	set(State::checking, "");
 	std::thread([mine] {

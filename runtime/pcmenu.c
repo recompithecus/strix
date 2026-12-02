@@ -10,21 +10,26 @@
  *     presents the game's last picture again with the panel over it (nvn_vk_pcmenu.c).
  * Controls: up / down choose a row, left / right (or A / Enter, B / Escape closes) change it; the mouse: point at a row,
  * click on the value (on '‹' for the one before). A change is written to graphics.ini at once (gfx_option_set: comments and
- * other keys kept) and applied while the game runs where the runtime can: cutscene_fps (the game library's switch), vsync
- * (present mode and pacing), the window (Linux), anisotropic filtering and texture detail (new samplers from then on), model detail, film grain, aspect,
+ * other keys kept) and applied while the game runs where the runtime can: vsync
+ * (present mode and pacing), the window (Linux), model detail, film grain, aspect,
  * resolution_scale (when the panel closes, so that going past 3.0 does not make its images; from the game's Options rows at
  * once: nvn_vk_draw.c rs_apply). The rest (frame_rate) is marked "applies at the next start". A key set by an environment
  * variable is shown and locked.
  * Rows with `optional` appear only when graphics.ini has their key (for keys of later builds; a frame-rate cap: one more row,
- * and its live field in gfx_option_set). texture_lod_bias applies live through the same sampler flush as anisotropic filtering.
+ * and its live field in gfx_option_set). Anisotropic filtering and the mip bias are fixed (16, -1; gfx_options.c) and have no rows since 2026-11-10.
  * The panel: drawn on the CPU (BGRA) when something changes, text with stb_truetype (third_party/, public domain / MIT) in
  * subsets of Marcellus and Source Sans 3 (SIL OFL 1.1, third_party/OFL-*.txt), embedded with #embed, the pictures from
  * runtime/art the same way; opaque, the whole window: the launcher's look (launcher/ui/witch.rcss). The same drawing
  * makes the first-start screen (draw_prep) for nvn_vk_draw.c.
  * Some rows are not graphics.ini's: button_prompts, swap_confirm and layout, of controllers.ini, shown by the game when it runs on (prompts.c).
- * A second page, Controls, has the buttons of gameplay by character (docs/RE_NOTES.md section 9): A on a row, then the button
+ * Two pages, Graphics and Controls, as tabs by the title: L / R on the pad, Q / E on the keyboard or a click change page.
+ * A page of more than 10 rows scrolls with the chosen row (a bar at the right shows where; the mouse: press or drag on it).
+ * Controls has the three rows of controllers.ini and Rebind buttons, which opens a page under it (back returns) with the
+ * buttons of gameplay by character (docs/RE_NOTES.md section 9): A on a row, then the button
  * to use for it, or left / right to go through them (for a player without a pad to press). A button already in use changes
- * places with the row's: a layout stays one button per action. From the game's Options, Controller, Controls it opens by itself.
+ * places with the row's: a layout stays one button per action. From the game's Options, Controller, Controls the panel
+ * opens on that page, and back closes it.
+ * The last row of the first page, Quit to desktop (issues 212, 277): A twice ends the game as closing its window does (display_quit).
  * Test aids: WT_PCMENU_SHOT=<folder> (nvn_vk_pcmenu.c), WT_PCMENU_OPEN=<seconds> opens it that long after the first pad
  * read (for scripted runs without keys), WT_PCMENU_LOG=1 logs each input step. */
 #include <windows.h>
@@ -36,6 +41,7 @@
 #include <time.h>
 #include "gfx_options.h"
 #include "rebind.h"
+#include "svg_rast.h"
 #define STBTT_STATIC
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "third_party/stb_truetype.h"
@@ -52,16 +58,26 @@ static const unsigned char k_font_uib[] = {
 
 extern volatile LONG g_guest_frozen;                       /* hostrt.c */
 extern volatile LONG g_display_close;                      /* display.c: the window is being closed (the game must run to exit) */
-__declspec(dllimport) extern volatile int game_cutscene_fps, game_model_lod;      /* game_shim_eh.c (the game library) */
+__declspec(dllimport) extern volatile int game_model_lod;      /* game_shim_eh.c (the game library) */
 void nnhid_menu_read(uint64_t *buttons, int *lx, int *ly, int swap_ab);       /* nnhid.c */
 __declspec(dllimport) extern volatile int game_hud_centre;        /* [witchtime] game_shim_eh.c h_ui_element */
 int nnhid_menu_key(int vk);
+int nnhid_menu_any_vk(void);                              /* the first key or mouse button down that can be bound (not F1, Esc) */
 uint32_t nnhid_menu_pad(void);
 int nvn_front_post_pcmenu(void);                           /* nvn_gl.c: 0 = not the Vulkan renderer */
+int nvn_vk_hdr_on(void);                                   /* nvn_vk.c: the picture goes out as HDR now */
 void display_vsync_apply(void);                            /* display.c */
 int display_window_apply(void);
+void display_quit(void);                                   /* the window's close, asked from here */
 void display_mouse_want(int on);
+int display_mouse_wheel_take(void);
 int nnpad_mouse_cfg(float *sens, int *invert);             /* nnpad_sdl.c */
+int nnpad_mouse_cam_set(const char *val);
+int nnpad_mouse_sens_set(const char *val);
+int nnpad_mouse_inv_set(const char *val);
+int nnpad_kb_vk(int idx);
+int nnpad_kb_set(int idx, int vk_packed);
+int nnpad_kb_reset(void);
 const char *nnpad_prompts_setting(void);
 int nnpad_prompts_set(const char *val);
 const char *nnpad_menu_swap_setting(void);
@@ -75,16 +91,17 @@ int nnpad_bind_get(int ch, unsigned char *out);
 int nnpad_bind_set(int ch, const unsigned char *b);
 int options_control_type(int ch);                          /* options_row.c */
 
-/* A_PROMPTS, A_MENU_SWAP, A_LAYOUT: keys of controllers.ini. A_PAGE: a row that opens the Controls page; from A_CHAR on its rows */
-enum { A_LIVE, A_CUT, A_MODEL, A_VSYNC, A_WINDOW, A_SIZE, A_SAMPLER, A_SCALE, A_RESTART, A_HUD, A_PROMPTS, A_MENU_SWAP, A_LAYOUT, A_PAGE, A_CHAR, A_PRESET, A_BIND };
-#define ROW_VALUES 12
+/* A_QUIT: ends the game. From A_PROMPTS on the Controls page's rows: A_PROMPTS, A_MENU_SWAP, A_LAYOUT keys of controllers.ini, A_PAGE opens a page of its own (slot: 2 the pad's buttons, rows from A_CHAR on; 3 the keyboard and mouse, issue 338, rows from A_KB_RESET on) */
+enum { A_LIVE, A_MODEL, A_VSYNC, A_WINDOW, A_SIZE, A_SCALE, A_RESTART, A_HUD, A_QUIT, A_PROMPTS, A_MENU_SWAP, A_LAYOUT, A_PAGE, A_CHAR, A_PRESET, A_BIND, A_KB_RESET, A_MOUSE_CAM, A_MOUSE_SENS, A_MOUSE_INV, A_KB };
+#define ROW_VALUES 16
 typedef struct {
     const char *key, *label, *help, *env, *dflt;           /* dflt: the reader's value when the key is not in the file */
     int apply, optional;
     const char *val[ROW_VALUES], *name[ROW_VALUES];
-    int slot;                                              /* A_BIND: the Pro button that does this in Type A */
+    int slot;                                              /* A_BIND: the Pro button that does this in Type A; A_KB: the [keyboard] binding 0..24 (nnpad_kb_vk); A_PAGE: the page */
 } Row;
 #define BIND(key, label, slot) {key, label, "A, then the button to use (it changes places with the one that had it). Left / right go through them.", NULL, NULL, A_BIND, 0, {0}, {0}, slot}
+#define KB(key, label, slot) {key, label, "A or a click, then the key or mouse button to use (it changes places with the action that had it). Left / right: first or second key. Del clears.", NULL, NULL, A_KB, 0, {0}, {0}, slot}
 static const Row k_rows[] = {
     {"window", "Display mode", "Windowed: a window of the size below. Borderless and fullscreen cover the monitor the window is on.", NULL, "windowed", A_WINDOW, 0,
      {"windowed", "borderless", "fullscreen"}, {"Windowed", "Borderless", "Fullscreen"}},
@@ -92,37 +109,51 @@ static const Row k_rows[] = {
      {"1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"}, {"1280 \xC3\x97 720", "1600 \xC3\x97 900", "1920 \xC3\x97 1080", "2560 \xC3\x97 1440", "3840 \xC3\x97 2160"}},
     {"vsync", "Vertical sync", "Auto: locked to a 60 / 120 / 240 Hz display, else the program's own 60 Hz clock. Off: no waiting, tearing allowed. On: the swapchain's FIFO.", "WT_VK_PRESENT", "auto", A_VSYNC, 0,
      {"auto", "display", "clock", "off", "on", "mailbox"}, {"Auto", "Display", "Clock", "Off", "On", "Mailbox"}},
-    {"cutscene_fps", "Cutscene frame rate", "The title, menus and cutscenes at 30 fps as on the console, or at 60 like gameplay. Movies keep their own rate.", "WT_CUTSCENE_FPS", "30", A_CUT, 0,
-     {"30", "60"}, {"30 fps", "60 fps"}},
-    {"frame_rate", "Frame rate (experimental)", "EXPERIMENTAL above 60: the game keeps real time, but some effects, input windows and countdowns may still run faster than at 60. Applies at the next start.", NULL, "60", A_RESTART, 0,
-     {"60", "90", "120"}, {"60 fps", "90 fps", "120 fps"}},
+    {"frame_rate", "Frame rate (experimental)", "Target frame rate (30 to 960 in graphics.ini), keeping real time down to 15 fps. Below 60 caps cleanly for weaker hardware; above 60 some effects, input windows and countdowns may still differ from 60. Applies at the next start.", NULL, "60", A_RESTART, 0,
+     {"30", "40", "60", "90", "120", "144", "165", "240"}, {"30 fps", "40 fps", "60 fps", "90 fps", "120 fps", "144 fps", "165 fps", "240 fps"}},
     {"resolution_scale", "Internal resolution", "The size the game renders at (900p is its own). Applies when this panel closes. The first time away from 900p the game may stop for a while as its shaders are prepared.", "WT_VK_SCALE", "1.0", A_SCALE, 0,
      {"0.4", "0.5", "0.6", "0.75", "0.8", "1.0", "1.2", "1.6", "2.0", "2.4", "3.0"},
      {"360p", "450p", "540p", "675p", "720p", "900p", "1080p", "1440p", "1800p", "2160p", "2700p"}},
-    {"anisotropic_filtering", "Anisotropic filtering", "Sharper textures at flat angles. Game: as the game set each texture.", NULL, "game", A_SAMPLER, 0,
-     {"game", "2", "4", "8", "16"}, {"Game", "2\xC3\x97", "4\xC3\x97", "8\xC3\x97", "16\xC3\x97"}},
-    {"texture_lod_bias", "Texture detail", "Below 0: finer mip levels, sharper textures in the distance (can shimmer). Above 0: blurrier.", "WT_TEXTURE_LOD_BIAS", "0", A_SAMPLER, 0,
-     {"-1", "-0.5", "0", "0.5", "1"}, {"\xE2\x80\x93" "1", "\xE2\x80\x93" "0.5", "0 \xE2\x80\x94 game", "+0.5", "+1"}},
     {"model_lod", "Model detail", "Highest: models keep their finest detail at any distance and far ones stay drawn. Weaker GPUs may lose frame rate.", "WT_MODEL_LOD", "game", A_MODEL, 0,
      {"game", "highest"}, {"Game", "Highest"}},
     {"film_grain", "Film grain", "The game's moving noise over the picture. Off: a clean picture; the vignette stays.", NULL, "on", A_LIVE, 0,
      {"on", "off"}, {"On", "Off"}},
-    {"upscaler", "FSR 3.1", "Experimental. Native AA smooths jagged edges, shimmer and fading objects over frames. Quality to Ultra Performance draw the scene smaller and upscale it (above 900p). Moving characters can leave trails. Applies when this panel closes.", "WT_UPSCALER", "off", A_SCALE, 0,
-     {"off", "fsr3", "fsr3_quality", "fsr3_balanced", "fsr3_performance", "fsr3_ultra_performance"}, {"Off", "Native AA", "Quality", "Balanced", "Performance", "Ultra Performance"}},
+    {"upscaler", "Upscaling", "Experimental: FSR 3.1, DLSS or FSR 4. Native AA smooths jagged edges, shimmer and fading objects over frames. Quality to Ultra Performance draw the scene smaller and upscale it (above 900p). DLAA, DLSS and FSR 4 need your own DLLs beside witch-time.exe (NVIDIA: nvngx_dlss.dll; AMD: amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll), else FSR 3.1 runs. Applies when this panel closes.", "WT_UPSCALER", "off", A_SCALE, 0,
+     {"off", "fsr3", "fsr3_quality", "fsr3_balanced", "fsr3_performance", "fsr3_ultra_performance", "dlaa", "dlss_quality", "dlss_balanced", "dlss_performance", "dlss_ultra_performance",
+      "fsr4", "fsr4_quality", "fsr4_balanced", "fsr4_performance", "fsr4_ultra_performance"},
+     {"Off", "FSR 3 Native AA", "FSR 3 Quality", "FSR 3 Balanced", "FSR 3 Performance", "FSR 3 Ultra Performance", "DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Performance", "DLSS Ultra Performance",
+      "FSR 4 Native AA", "FSR 4 Quality", "FSR 4 Balanced", "FSR 4 Performance", "FSR 4 Ultra Performance"}},      /* [witchtime] issue 190: the DLSS values need an NVIDIA RTX GPU and the player's nvngx_dlss.dll (Linux: libnvidia-ngx-dlss.so.<version>); else FSR runs */
+    {"sharpness", "Sharpness", "Sharpens the picture after the upscaler (FSR 3, DLSS or FSR 4 alike). Needs Upscaling on. High values can show bright outlines and more noise.", "WT_SHARPNESS", "0", A_LIVE, 0,
+     {"0", "20", "40", "60", "80", "100"}, {"Off", "20 %", "40 %", "60 %", "80 %", "100 %"}},      /* [witchtime] issue 119 (nvn_vk_fsr.c fsr_run) */
+    {"frame_generation", "Frame generation", "Experimental, Windows. A generated picture between every two frames: twice the frame rate on screen, about half a frame more delay. Needs Upscaling on, a 120 Hz display (or vsync off) and your own DLLs beside witch-time.exe (AMD: amd_fidelityfx_framegeneration_vk.dll; NVIDIA: nvngx_dlssg.dll).", "WT_FRAMEGEN", "off", A_LIVE, 0,
+     {"off", "on"}, {"Off", "On"}},      /* [witchtime] issue 119 (nvn_vk_fg.c) */
+    {"frame_generator", "Frame generation: type", "Whose frame generation makes the pictures. FSR: AMD's amd_fidelityfx_loader_vk.dll and amd_fidelityfx_framegeneration_vk.dll. DLSS: NVIDIA's nvngx_dlss.dll and nvngx_dlssg.dll (RTX 40 or newer). Copy them beside witch-time.exe.", NULL, "fsr", A_LIVE, 0,
+     {"fsr", "dlss"}, {"FSR", "DLSS"}},
+    {"frame_generation_hud", "Frame generation: HUD", "On: the generator also gets each frame without the HUD, so health bars, the combo counter and prompts stay sharp on generated pictures. Off: the finished frame only (the HUD can smear). Try Off if the HUD flickers.", "WT_FG_HUD", "on", A_LIVE, 0,
+     {"on", "off"}, {"On", "Off"}},      /* [witchtime] issue 119 (nvn_vk_fg.c fg_draw) */
+    {"hdr", "HDR", "Auto: HDR output while the desktop's HDR is on for this monitor. The scene's lights go above white, up to HDR peak; menus and the HUD stay at white.", NULL, "auto", A_LIVE, 0,
+     {"auto", "off", "on"}, {"Auto", "Off", "On"}},
+    {"hdr_paper_white", "HDR white", "How bright the game's white is with HDR on. Auto: the desktop's brightness of SDR programs.", NULL, "auto", A_LIVE, 0,
+     {"auto", "100", "150", "200", "250", "300", "400"}, {"Auto", "100 nits", "150 nits", "200 nits", "250 nits", "300 nits", "400 nits"}},
+    {"hdr_peak", "HDR peak", "How bright the scene's brightest parts get with HDR on: your monitor's peak brightness. Auto: what the desktop says (Linux), 1000 on Windows.", NULL, "auto", A_LIVE, 0,
+     {"auto", "400", "600", "800", "1000", "1500", "2000", "4000"}, {"Auto", "400 nits", "600 nits", "800 nits", "1000 nits", "1500 nits", "2000 nits", "4000 nits"}},
     {"aspect", "Picture fit", "Keep shape: the picture keeps its shape, with black bars on a window of another shape. Stretch: it fills the window.", NULL, "keep", A_LIVE, 0,
      {"keep", "stretch"}, {"Keep shape", "Stretch"}},
     {"aspect_ratio", "Aspect ratio", "Fixed: the game's 16:9. Unlocked: the window's shape at the start (borderless and fullscreen: the monitor's); wider shows more at the sides, narrower more above and below.", "RECOMPS_ASPECT", "16:9", A_RESTART, 0,
      {"16:9", "auto"}, {"Fixed", "Unlocked"}},
     {"hud_area", "HUD layout", "With an aspect ratio wider than 16:9. Full Screen: health, gauges and score at the screen's edges. Centered: in a 16:9 area in the middle.", NULL, "screen", A_HUD, 0,
      {"screen", "16:9"}, {"Full Screen", "Centered"}},
-    {"button_prompts", "Button prompts", "Which buttons the game shows. Auto follows what you use, pad, keyboard or mouse. The others always show that set.", NULL, "auto", A_PROMPTS, 0,
-     {"auto", "playstation", "xbox", "switch", "keyboard"}, {"Auto", "PlayStation", "Xbox", "Switch", "Keyboard"}},
-    {"swap_confirm", "Swap Confirm", "Menus confirm with B and go back with A, and show it. Gameplay and the keyboard stay the same. This panel follows when it next opens.", NULL, "off", A_MENU_SWAP, 0,
+    {"frame_time_overlay", "Performance overlay", "The frame rate and the frame time of the last second, at the top right of the picture.", NULL, "off", A_LIVE, 0,
      {"off", "on"}, {"Off", "On"}},
-    {"layout", "Face buttons", "Position: the right button acts as A, as on a Switch. Printed letter: the button marked A, Cross as A on PlayStation pads. Prompts follow.", NULL, "auto", A_LAYOUT, 0,
-     {"auto", "positional", "labels"}, {"Auto", "Position", "Printed letter"}},
-    {"controls", "Controls", "Rebind every button of gameplay, for Bayonetta and for Viola. Menus keep theirs, and the game's prompts show yours.", NULL, "open", A_PAGE, 0,
-     {"open"}, {"Open"}},
+    {"audio_output", "Audio output", "Stereo: the game mixes down to two channels, as a console set to stereo. Surround: the game's own 5.1 mix goes to your sound device (fewer speakers get it mixed down). Applies at the next start.", "WT_AUDIO_CHANNELS", "stereo", A_RESTART, 0,
+     {"stereo", "surround"}, {"Stereo", "Surround (5.1)"}},
+    {"volume", "Volume", "The game's loudness. 100 % is the game's own level; above it the loudest passages can distort.", NULL, "100", A_LIVE, 0,
+     {"0", "25", "50", "75", "100", "125", "150", "175", "200"}, {"Muted", "25 %", "50 %", "75 %", "100 %", "125 %", "150 %", "175 %", "200 %"}},
+    {"language", "Language", "The game's language. Auto follows your system display language. Applies at the next start.", "WT_LANGUAGE", "auto", A_RESTART, 0,
+     {"auto", "en-US", "fr", "de", "it", "es", "ja", "ko", "zh-Hans", "zh-Hant", "ru"},
+     {"Auto", "English", "French", "German", "Italian", "Spanish", "Japanese", "Korean", "Chinese (Simp.)", "Chinese (Trad.)", "Russian"}},
+    {"quit", "Quit to desktop", "Ends the game, as closing its window does. Progress since the last save is lost. A asks once more first.", NULL, "quit", A_QUIT, 0,
+     {"quit"}, {"Quit"}},      /* issues 212, 277: a pad-only player in fullscreen had no way out */
     {"bind_character", "Character", "Each character keeps a layout.", NULL, "bayonetta", A_CHAR, 0, {"bayonetta", "viola"}, {"Bayonetta", "Viola"}},
     {"bind_preset", "Preset", "The game's four control types, as a start. Game's setting: no layout, what the save had.", NULL, "game", A_PRESET, 0,
      {"game", "a", "b", "c", "d"}, {"Game's setting", "Type A", "Type B", "Type C", "Type D"}},
@@ -131,6 +162,33 @@ static const Row k_rows[] = {
     BIND("bind_stance", "Stance Change", RB_R), BIND("bind_lock", "Camera / Lock On", 5), BIND("bind_way", "Waypoint", 4),
     BIND("bind_d1", "Demon Select, left", 12), BIND("bind_d2", "Demon Select, up", 13), BIND("bind_d3", "Demon Select, right", 14),
     BIND("bind_taunt", "Taunt", RB_DOWN), BIND("bind_sub", "Subscreen", 11), BIND("bind_pause", "Pause", 10),
+    {"button_prompts", "Button prompts", "Which buttons the game shows. Auto follows what you use, pad, keyboard or mouse. The others always show that set.", NULL, "auto", A_PROMPTS, 0,
+     {"auto", "playstation", "xbox", "switch", "keyboard"}, {"Auto", "PlayStation", "Xbox", "Switch", "Keyboard"}},
+    {"swap_confirm", "Swap Confirm", "Menus confirm with B and go back with A, and show it. Gameplay and the keyboard stay the same. This panel follows when it next opens.", NULL, "off", A_MENU_SWAP, 0,
+     {"off", "on"}, {"Off", "On"}},
+    {"layout", "Face buttons", "Position: the right button acts as A, as on a Switch. Printed letter: the button marked A, Cross as A on PlayStation pads. Prompts follow.", NULL, "auto", A_LAYOUT, 0,
+     {"auto", "positional", "labels"}, {"Auto", "Position", "Printed letter"}},
+    {"controls", "Rebind buttons", "Rebind every button of gameplay, for Bayonetta and for Viola. Menus keep theirs, and the game's prompts show yours.", NULL, "open", A_PAGE, 0,
+     {"open"}, {"Open"}, 2},
+    {"kb_controls", "Rebind keys", "Rebind the keyboard and the mouse buttons, two keys an action, and set the mouse camera. The game's prompts show the first key.", NULL, "open", A_PAGE, 0,
+     {"open"}, {"Open"}, 3},
+    /* issue 338: the keyboard and mouse page, [keyboard] of controllers.ini */
+    {"kb_reset", "Reset to defaults", "Every key, mouse button and mouse camera setting as the game came. A asks once more first.", NULL, "reset", A_KB_RESET, 0,
+     {"reset"}, {"Reset"}},
+    {"mouse_camera", "Mouse camera", "The mouse moves the camera while the game window is in front. Esc or Alt+Tab lets the cursor go.", NULL, "on", A_MOUSE_CAM, 0,
+     {"off", "on"}, {"Off", "On"}},
+    {"mouse_sensitivity", "Mouse sensitivity", "How fast the mouse turns the camera. 1.0\xC3\x97: full speed at 1200 counts a second.", NULL, "1.0", A_MOUSE_SENS, 0,
+     {"0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0"},
+     {"0.25\xC3\x97", "0.5\xC3\x97", "0.75\xC3\x97", "1.0\xC3\x97", "1.25\xC3\x97", "1.5\xC3\x97", "2.0\xC3\x97", "2.5\xC3\x97", "3.0\xC3\x97"}},
+    {"mouse_invert_y", "Invert mouse Y", "On: the mouse up turns the camera down.", NULL, "off", A_MOUSE_INV, 0,
+     {"off", "on"}, {"Off", "On"}},
+    KB("kb_punch", "Punch", 2), KB("kb_kick", "Kick / Confirm", 0), KB("kb_jump", "Jump / Back", 1), KB("kb_shoot", "Shoot", 3),
+    KB("kb_dodge", "Dodge", RB_ZR), KB("kb_demon", "Demon Slave", RB_ZL), KB("kb_weapon", "Weapon Switch", RB_L),
+    KB("kb_stance", "Stance Change", RB_R), KB("kb_lock", "Camera / Lock On", 5), KB("kb_way", "Waypoint", 4),
+    KB("kb_d1", "Demon Select / Menu, left", 12), KB("kb_d2", "Demon Select / Menu, up", 13), KB("kb_d3", "Demon Select / Menu, right", 14),
+    KB("kb_taunt", "Taunt / Menu, down", RB_DOWN), KB("kb_sub", "Subscreen", 11), KB("kb_pause", "Pause", 10),
+    KB("kb_move_u", "Move up", 17), KB("kb_move_d", "Move down", 19), KB("kb_move_l", "Move left", 16), KB("kb_move_r", "Move right", 18), KB("kb_walk", "Walk", 24),
+    KB("kb_cam_u", "Camera up", 21), KB("kb_cam_d", "Camera down", 23), KB("kb_cam_l", "Camera left", 20), KB("kb_cam_r", "Camera right", 22),
 };
 #define NROW ((int)(sizeof k_rows / sizeof k_rows[0]))
 
@@ -143,17 +201,21 @@ static volatile LONG g_release;                            /* a bit per npad id:
 static int g_sel, g_cur[NROW], g_start[NROW], g_shown[NROW], g_lock_why[NROW], g_inited, g_said_restart[NROW], g_nowin;
 static char g_raw[NROW][32];                               /* a value of the file that is none of the row's: shown as it is */
 static unsigned g_ver;
-static int g_env_cut, g_env_set[NROW];
+static int g_env_set[NROW];
 static int g_swap;                                         /* swap_confirm as this opening of the panel began: a change must not turn the press that made it into "close" */
-static int g_page, g_direct;                               /* 1 = Controls, the rows from A_CHAR on; g_direct: opened there, so back closes */
+static int g_quit_ask;                                    /* the Quit row (or the keys' Reset row) was pressed once: the next press on it does it */
+#define PCM_VIS 10                                             /* the rows a page shows at once (the launcher's) */
+static int g_scroll, g_bar[4], g_bar_n;                    /* the first row shown, of the page's; the scroll bar's box and the page's rows (0: no bar) */
+static int g_page, g_direct, g_tab_r[2][4];                /* the page: 0 Graphics, 1 Controls, 2 its buttons (g_direct: opened there, so back closes), 3 its keys; the tabs' boxes (clicks) */
+static int g_kb[25], g_kb_col, g_cap_col;                  /* issue 338: the keys shown (first | second << 8); the column chosen (0 first key, 1 second) and the one that waits */
 static int g_ch, g_cap = -1, g_fam, g_letter;              /* the character shown; the row that waits for a button; the button names */
 static uint8_t g_b[2][16];                                 /* the layouts shown: as saved, else the game's type */
 static int g_b_on[2];                                      /* saved */
-/* the environment as the program started (gfx_options sets WT_CUTSCENE_FPS itself, later) */
+/* the environment as the program started (gfx_options sets WT_MODEL_LOD / RECOMPS_ASPECT itself, later) */
 __attribute__((constructor)) static void pcmenu_env(void) {
     for (int i = 0; i < NROW; i++) g_env_set[i] = k_rows[i].env && getenv(k_rows[i].env) != NULL;
 }
-static int row_on(int i) { return g_shown[i] && g_page == (k_rows[i].apply >= A_CHAR); }
+static int row_on(int i) { return g_shown[i] && g_page == (k_rows[i].apply >= A_KB_RESET ? 3 : k_rows[i].apply >= A_CHAR ? 2 : k_rows[i].apply >= A_PROMPTS) && (strncmp(k_rows[i].key, "hdr_", 4) || nvn_vk_hdr_on()); }      /* HDR's two brightness rows: while the picture goes out as HDR */
 static int row_count(int i) { if (k_rows[i].apply == A_BIND) return 16; int n = 0; while (n < ROW_VALUES && k_rows[i].val[n]) n++; return n; }
 static int find_val(int i, const char *v) {
     for (int k = 0; k < row_count(i); k++) {
@@ -176,9 +238,24 @@ static void binds_show(void) {                             /* the Controls rows 
         g_start[i] = g_cur[i];
     }
 }
+static void kb_show(void) {                                /* the keys' rows from controllers.ini as it is now; a key's g_cur is its two keys */
+    float sens = 1; int inv = 0, cam = nnpad_mouse_cfg(&sens, &inv);
+    char sv[16];
+    snprintf(sv, sizeof sv, "%.4g", sens);
+    for (int k = 0; k < 25; k++) g_kb[k] = nnpad_kb_vk(k);
+    for (int i = 0; i < NROW; i++) {
+        const Row *r = &k_rows[i];
+        if (r->apply == A_KB) g_cur[i] = g_kb[r->slot];
+        else if (r->apply == A_MOUSE_CAM) g_cur[i] = cam != 0;
+        else if (r->apply == A_MOUSE_INV) g_cur[i] = inv != 0;
+        else if (r->apply == A_MOUSE_SENS) { if ((g_cur[i] = find_val(i, sv)) < 0) snprintf(g_raw[i], sizeof g_raw[i], "%s\xC3\x97", sv); }
+    }
+}
 static void binds_load(void) {
     for (int ch = 0; ch < 2; ch++) if (!(g_b_on[ch] = nnpad_bind_get(ch, g_b[ch]))) rb_preset(ch, options_control_type(ch), g_b[ch]);
     binds_show();
+    kb_show();
+    for (int i = 0; i < NROW; i++) if (k_rows[i].apply >= A_KB_RESET) g_start[i] = g_cur[i];
 }
 static int bind_assign(int slot, int button) {             /* the button that had it takes the row's old one */
     uint8_t *r = g_b[g_ch];
@@ -188,7 +265,8 @@ static int bind_assign(int slot, int button) {             /* the button that ha
     return nnpad_bind_set(g_ch, r);
 }
 static void page_go(int page) {
-    g_page = page; g_cap = -1;
+    g_page = page; g_cap = -1; g_quit_ask = 0; g_kb_col = 0;
+    if (page != 2) g_direct = 0;
     g_sel = 0;
     while (g_sel < NROW - 1 && !row_on(g_sel)) g_sel++;
 }
@@ -197,17 +275,18 @@ static void menu_init(void) {                              /* the first opening:
     char v[64];
     for (int i = 0; i < NROW; i++) {
         const Row *r = &k_rows[i];
-        int have = r->apply == A_SIZE || r->apply == A_PROMPTS || r->apply == A_MENU_SWAP || r->apply >= A_LAYOUT || gfx_ini_get(r->key, v, sizeof v);
-        if (r->apply == A_SIZE) snprintf(v, sizeof v, "%dx%d", o->width, o->height);      /* WT_WINDOW included */
+        int have = r->apply == A_SIZE || r->apply >= A_QUIT || gfx_ini_get(r->key, v, sizeof v);
+        if (r->apply == A_WINDOW) { static const char *const w[3] = {"windowed", "borderless", "fullscreen"}; snprintf(v, sizeof v, "%s", w[o->window_mode]); have = 1; }      /* [witchtime] what runs: Big Picture's borderless included (gfx_options.c) */
+        else if (r->apply == A_SIZE) snprintf(v, sizeof v, "%dx%d", o->width, o->height);      /* WT_WINDOW included */
         else if (r->apply == A_PROMPTS) snprintf(v, sizeof v, "%s", nnpad_prompts_setting());
         else if (r->apply == A_MENU_SWAP) snprintf(v, sizeof v, "%s", nnpad_menu_swap_setting());
         else if (r->apply == A_LAYOUT) snprintf(v, sizeof v, "%s", nnpad_layout_setting());
-        else if (r->apply == A_BIND) { g_shown[i] = 1; continue; }
-        else if (!have || r->apply >= A_PAGE) snprintf(v, sizeof v, "%s", r->dflt);
+        else if (r->apply == A_BIND || r->apply == A_KB) { g_shown[i] = 1; continue; }
+        else if (!have || r->apply >= A_QUIT) snprintf(v, sizeof v, "%s", r->dflt);
         g_shown[i] = !r->optional || have;
         if ((g_cur[i] = find_val(i, v)) < 0) snprintf(g_raw[i], sizeof g_raw[i], "%s", v);
         g_start[i] = g_cur[i];
-        g_lock_why[i] = g_env_set[i] ? 1 : o->profile == 1 && (!strcmp(r->key, "vsync") || !strcmp(r->key, "resolution_scale") || !strcmp(r->key, "anisotropic_filtering")) ? 2 : 0;
+        g_lock_why[i] = g_env_set[i] ? 1 : o->profile == 1 && (!strcmp(r->key, "vsync") || !strcmp(r->key, "resolution_scale")) ? 2 : r->apply == A_SIZE && g_cur[i - 1] ? 3 : 0;   /* 3: not windowed (the window row is the one above) */
     }
     if (!g_shown[g_sel]) g_sel = 0;
     g_inited = 1;
@@ -253,6 +332,7 @@ static void layer_blend(int x, int y, float b, float g, float r, float a) {   /*
     if (x < l->x0) l->x0 = x; if (y < l->y0) l->y0 = y; if (x + 1 > l->x1) l->x1 = x + 1; if (y + 1 > l->y1) l->y1 = y + 1;
 }
 static unsigned g_drawn_ver = ~0u, g_gen;
+static int g_pill_x[NROW][2];                              /* a key row's two boxes: where each starts (hover, clicks) */
 static int g_row_y[NROW], g_row_h, g_row_x0[NROW], g_row_x1[NROW], g_val_x0[NROW], g_val_x1[NROW], g_close_r[4];   /* row_x: a row's own span (hover, clicks) */
 typedef struct { uint8_t b, g, r; } Rgb;
 static const Rgb C_PEARL = {242, 237, 238}, C_PEARL_LO = {218, 209, 211}, C_INK = {46, 32, 36}, C_MUTE = {104, 88, 93},
@@ -264,6 +344,13 @@ static int fonts_init(void) {
     return stbtt_InitFont(&g_f_head, k_font_head, stbtt_GetFontOffsetForIndex(k_font_head, 0)) &&
            stbtt_InitFont(&g_f_ui, k_font_ui, stbtt_GetFontOffsetForIndex(k_font_ui, 0)) &&
            stbtt_InitFont(&g_f_uib, k_font_uib, stbtt_GetFontOffsetForIndex(k_font_uib, 0));
+}
+/* Under g_lock, before anything is drawn. The fonts have their own test: the Options screen's rows (pcmenu_key_get) call
+ * menu_init without them, and a hint drawn after that read a font that was never set up (issue #245). */
+static int draw_ready(void) {
+    if (!g_f_ui.data && !fonts_init()) return 0;
+    if (!g_inited) menu_init();
+    return 1;
 }
 static void put(int x, int y, Rgb c, float a) {
     if (x < 0 || y < 0 || x >= g_pw || y >= g_ph || a <= 0) return;
@@ -309,9 +396,9 @@ static void soft_disc(float cx, float cy, float r, Rgb c, float a) {     /* a gl
     }
 }
 
-/* ---- the art (runtime/art, made by the design's scripts): 8-bit BMPs whose palette carries alpha in its fourth byte,
- * colours premultiplied. The wheel in the pearl side's grey and in the indigo side's lilac, the two hands, the stripe. ---- */
-typedef struct { int w, h, stride; const uint8_t *pal, *px; int bx0, by0, bx1, by1; } Art;      /* px: the bottom row first, as a BMP is; b: the box with alpha */
+/* ---- the art (runtime/art): 8-bit BMPs whose palette carries alpha in its fourth byte (colours premultiplied), and
+ * SVGs rasterized into premultiplied BGRA (the two hands). The wheel in pearl-side grey and indigo-side lilac, the hands, the stripe. ---- */
+typedef struct { int w, h, stride; const uint8_t *pal, *px; const uint8_t *bgra; int bx0, by0, bx1, by1; } Art;      /* px: bottom row first (BMP); bgra: top row first (SVG); b: alpha box */
 static Art art_load(const unsigned char *b, size_t n) {
     Art a = {0};
     if (n < 54 + 1024 || b[0] != 'B' || b[1] != 'M') return a;
@@ -325,14 +412,21 @@ static Art art_load(const unsigned char *b, size_t n) {
     if (a.bx1 <= a.bx0) a.w = 0;
     return a;
 }
-static void art_texel(const Art *a, int x, int y, float out[4]) {       /* B G R A premultiplied, 0..255; outside: nothing */
-    if (x < 0 || y < 0 || x >= a->w || y >= a->h) { out[0] = out[1] = out[2] = out[3] = 0; return; }
-    const uint8_t *e = a->pal + (size_t)a->px[(size_t)(a->h - 1 - y) * a->stride + x] * 4;
-    out[0] = e[0]; out[1] = e[1]; out[2] = e[2]; out[3] = e[3];
+static Art art_load_svg(const unsigned char *b, size_t n, int target_h) {
+    Art a = {0};
+    uint8_t *px = svg_rasterize(b, n, target_h, 1.0f, 1, &a.w, &a.h);
+    if (!px) return a;
+    a.bgra = px;
+    a.bx0 = a.w; a.by0 = a.h; a.bx1 = a.by1 = 0;
+    for (int y = 0; y < a.h; y++) for (int x = 0; x < a.w; x++)
+        if (px[((size_t)y * a.w + x) * 4 + 3]) { if (x < a.bx0) a.bx0 = x; if (y < a.by0) a.by0 = y; if (x + 1 > a.bx1) a.bx1 = x + 1; if (y + 1 > a.by1) a.by1 = y + 1; }
+    if (a.bx1 <= a.bx0) { free(px); a.bgra = NULL; a.w = a.h = 0; }
+    return a;
 }
 static const uint8_t k_clear[4];
-static inline const uint8_t *art_entry(const Art *a, int x, int y) {    /* the palette entry of a texel; clear outside */
+static inline const uint8_t *art_entry(const Art *a, int x, int y) {    /* premultiplied BGRA of a texel; clear outside */
     if (x < 0 || y < 0 || x >= a->w || y >= a->h) return k_clear;
+    if (a->bgra) return a->bgra + ((size_t)y * a->w + x) * 4;
     return a->pal + (size_t)a->px[(size_t)(a->h - 1 - y) * a->stride + x] * 4;
 }
 static inline void art_sample(const Art *a, float u, float v, float out[4]) {  /* bilinear at source coordinates (u, v) */
@@ -455,10 +549,10 @@ static const unsigned char k_wd_top[] = {
 #embed "art/wheel-dark-top.bmp"
 };
 static const unsigned char k_art_hand_minute[] = {
-#embed "art/hand-minute.bmp"
+#embed "art/hand-minute.svg"
 };
 static const unsigned char k_art_hand_hour[] = {
-#embed "art/hand-hour.bmp"
+#embed "art/hand-hour.svg"
 };
 static const unsigned char k_art_stripe[] = {
 #embed "art/stripe.bmp"
@@ -474,7 +568,8 @@ static void art_init(void) {
     LOAD(g_wheel_dark.ring1, k_wd_ring1); LOAD(g_wheel_dark.ring2, k_wd_ring2); LOAD(g_wheel_dark.base, k_wd_base); LOAD(g_wheel_dark.top, k_wd_top);
     LOAD(g_wheel_dark.gear1, k_wd_gear1); LOAD(g_wheel_dark.gear2, k_wd_gear2); LOAD(g_wheel_dark.gear3, k_wd_gear3);
 #undef LOAD
-    g_hand_minute = art_load(k_art_hand_minute, sizeof k_art_hand_minute); g_hand_hour = art_load(k_art_hand_hour, sizeof k_art_hand_hour);
+    g_hand_minute = art_load_svg(k_art_hand_minute, sizeof k_art_hand_minute, 1920);
+    g_hand_hour = art_load_svg(k_art_hand_hour, sizeof k_art_hand_hour, 1920);
     g_stripe = art_load(k_art_stripe, sizeof k_art_stripe);
 }
 static int art_id(const Art *a) {                           /* the art's number for the GPU path: the light wheel's 7 layers, the dark wheel's, the two hands */
@@ -503,7 +598,7 @@ void *pcmenu_art_pixels(int id, int *w, int *h) {
  * composed over the moving parts). The gears' centres and size are fractions of the 800 px drawing. */
 static void wheel_still(const Wheel *w, float cx, float cy, float R, float alpha, float clip_top) { art_blit(&w->base, cx - R, cy - R, 2 * R, 2 * R, alpha, 0, clip_top); }
 static void wheel_hub(const Wheel *w, float cx, float cy, float R, float alpha, float clip_top) { art_blit(&w->top, cx - R, cy - R, 2 * R, 2 * R, alpha, 0, clip_top); }
-static void wheel_turn(const Wheel *w, float cx, float cy, float R, float alpha, int hands, float clip_top, double t) {
+static void wheel_turn(const Wheel *w, float cx, float cy, float R, float alpha, float clip_top, double t) {
     float deg = (float)fmod(t * 3, 360), deg2 = (float)fmod(t * 360 / 160, 360), dg1 = (float)fmod(t * 36, 360), dg2 = (float)fmod(t * 360 / 14, 360);
     g_ann0 = 0.78f; g_ann1 = 0.985f; art_blit(&w->ring1, cx - R, cy - R, 2 * R, 2 * R, alpha, deg, clip_top);
     g_ann0 = 0.61f; g_ann1 = 0.73f; art_blit(&w->ring2, cx - R, cy - R, 2 * R, 2 * R, alpha, -deg2, clip_top);
@@ -512,12 +607,13 @@ static void wheel_turn(const Wheel *w, float cx, float cy, float R, float alpha,
     const Art *g[3] = {&w->gear1, &w->gear2, &w->gear3};
     float gs = 0.2f * 2 * R;
     for (int k = 0; k < 3; k++) art_blit(g[k], cx - R + gc[k][0] * 2 * R - gs / 2, cy - R + gc[k][1] * 2 * R - gs / 2, gs, gs, alpha, k == 0 ? -dg1 : dg2, clip_top);
-    if (!hands) return;
+}
+static void wheel_hands(float cx, float cy, float R, float alpha, float clip_top) {
     time_t now = time(NULL);
     struct tm *tm = localtime(&now);
-    float m = tm ? tm->tm_min + tm->tm_sec / 60.0f : 0, h = tm ? (tm->tm_hour % 12) + m / 60 : 0, hb = 2 * R;      /* the hand pictures are drawn in the wheel's box */
-    art_blit(&g_hand_hour, cx - hb / 2, cy - hb / 2, hb, hb, alpha, h * 30, clip_top);
-    art_blit(&g_hand_minute, cx - hb / 2, cy - hb / 2, hb, hb, alpha, m * 6, clip_top);
+    float m = tm ? tm->tm_min + tm->tm_sec / 60.0f : 0, h = tm ? (tm->tm_hour % 12) + m / 60 : 0, hb = 2 * R;
+    if (g_hand_hour.h) { float hw = hb * g_hand_hour.w / g_hand_hour.h; art_blit(&g_hand_hour, cx - hw / 2, cy - hb / 2, hw, hb, alpha, h * 30, clip_top); }
+    if (g_hand_minute.h) { float mw = hb * g_hand_minute.w / g_hand_minute.h; art_blit(&g_hand_minute, cx - mw / 2, cy - hb / 2, mw, hb, alpha, m * 6, clip_top); }
 }
 static double anim_t(void) { return (double)(GetTickCount64() % 3600000ull) / 1000.0; }     /* seconds, wrapping each hour (the turns divide an hour) */
 
@@ -591,8 +687,63 @@ static const char *row_label(int i) {                      /* the words of the g
     if (k_rows[i].apply != A_BIND || !g_ch) return k_rows[i].label;
     return s == RB_R ? "Block" : s == RB_ZL ? "Summon Cheshire" : s == RB_L || (s >= 12 && s <= 14) ? "Not used" : k_rows[i].label;
 }
+static const char *kb_vk_label(int vk, char *out, size_t cap) {
+    vk &= 0xff;
+    if (!vk) { snprintf(out, cap, "-"); return out; }
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) { snprintf(out, cap, "%c", vk); return out; }
+    switch (vk) {
+    case VK_LBUTTON:  snprintf(out, cap, "Mouse 1"); return out;
+    case VK_RBUTTON:  snprintf(out, cap, "Mouse 2"); return out;
+    case VK_MBUTTON:  snprintf(out, cap, "Mouse 3"); return out;
+    case VK_XBUTTON1: snprintf(out, cap, "Mouse 4"); return out;
+    case VK_XBUTTON2: snprintf(out, cap, "Mouse 5"); return out;
+    case VK_LEFT:     snprintf(out, cap, "Left"); return out;
+    case VK_UP:       snprintf(out, cap, "Up"); return out;
+    case VK_RIGHT:    snprintf(out, cap, "Right"); return out;
+    case VK_DOWN:     snprintf(out, cap, "Down"); return out;
+    case VK_RETURN:   snprintf(out, cap, "Enter"); return out;
+    case VK_BACK:     snprintf(out, cap, "Backspace"); return out;
+    case VK_SPACE:    snprintf(out, cap, "Space"); return out;
+    case VK_TAB:      snprintf(out, cap, "Tab"); return out;
+    case VK_ESCAPE:   snprintf(out, cap, "Esc"); return out;
+    case VK_SHIFT:    snprintf(out, cap, "Shift"); return out;
+    case VK_CONTROL:  snprintf(out, cap, "Ctrl"); return out;
+    case VK_MENU:     snprintf(out, cap, "Alt"); return out;
+    case VK_LSHIFT:   snprintf(out, cap, "LShift"); return out;
+    case VK_RSHIFT:   snprintf(out, cap, "RShift"); return out;
+    case VK_LCONTROL: snprintf(out, cap, "LCtrl"); return out;
+    case VK_RCONTROL: snprintf(out, cap, "RCtrl"); return out;
+    case VK_LMENU:    snprintf(out, cap, "LAlt"); return out;
+    case VK_RMENU:    snprintf(out, cap, "RAlt"); return out;
+    case 0x21:        snprintf(out, cap, "PgUp"); return out;
+    case 0x22:        snprintf(out, cap, "PgDn"); return out;
+    case 0x23:        snprintf(out, cap, "End"); return out;
+    case 0x24:        snprintf(out, cap, "Home"); return out;
+    case 0x2D:        snprintf(out, cap, "Ins"); return out;
+    case 0x2E:        snprintf(out, cap, "Del"); return out;
+    case 0xBA:        snprintf(out, cap, ";"); return out;
+    case 0xBB:        snprintf(out, cap, "="); return out;
+    case 0xBC:        snprintf(out, cap, ","); return out;
+    case 0xBD:        snprintf(out, cap, "-"); return out;
+    case 0xBE:        snprintf(out, cap, "."); return out;
+    case 0xBF:        snprintf(out, cap, "/"); return out;
+    case 0xC0:        snprintf(out, cap, "`"); return out;
+    case 0xDB:        snprintf(out, cap, "["); return out;
+    case 0xDC:        snprintf(out, cap, "\\"); return out;
+    case 0xDD:        snprintf(out, cap, "]"); return out;
+    case 0xDE:        snprintf(out, cap, "'"); return out;
+    default:
+        if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD0 + 9) { snprintf(out, cap, "Num %d", vk - VK_NUMPAD0); return out; }
+        if (vk >= VK_F1 && vk <= VK_F1 + 11) { snprintf(out, cap, "F%d", vk - VK_F1 + 1); return out; }
+        snprintf(out, cap, "0x%02X", vk);
+        return out;
+    }
+}
 static const char *val_name(int i) {
     if (i == g_cap) return "Press a button\xE2\x80\xA6";
+    if (k_rows[i].apply == A_QUIT && g_quit_ask) return "Press again to quit";
+    if (k_rows[i].apply == A_KB_RESET && g_quit_ask) return "Press again to reset";
+    if (k_rows[i].apply == A_KB) return "";               /* (its two boxes are drawn by the row) */
     if (k_rows[i].apply == A_BIND) return pad_name(g_cur[i]);
     return g_cur[i] >= 0 ? k_rows[i].name[g_cur[i]] : g_raw[i];
 }
@@ -704,21 +855,40 @@ static void draw_panel(int W, int H) {
     }
     if (g_gpu) return;                             /* the renderer draws the moving parts and the layers over this ground */
     double t = anim_t();
-    g_clip_right = 1; wheel_turn(&g_wheel, wl_x, wl_y, wl_r, 0.34f, 0, edge, t); g_clip_right = 0;
+    g_clip_right = 1; wheel_turn(&g_wheel, wl_x, wl_y, wl_r, 0.34f, edge, t); g_clip_right = 0;
     layer_over(&g_hubs);
     layer_over(&g_words);
 }
 static void draw_panel_words(int W, int H, float s) {
-    int nshow = 0;
-    for (int i = 0; i < NROW; i++) nshow += row_on(i);
+    /* a page of more than PCM_VIS rows scrolls: that many are shown, the chosen one always among them */
+    int nall = 0, selk = 0;
+    for (int i = 0; i < NROW; i++) { if (i == g_sel) selk = nall; nall += row_on(i); }
+    int nshow = nall > PCM_VIS ? PCM_VIS : nall;
+    if (selk < g_scroll) g_scroll = selk;
+    if (selk >= g_scroll + nshow) g_scroll = selk - nshow + 1;
+    if (g_scroll > nall - nshow) g_scroll = nall - nshow;
     /* where you are: the title at the top of the segment, by the stripe */
     float edge = 360 * s;                                  /* (panel_wheel's) */
     int ty = (int)(40 * s), tx = (int)(edge + 40 * TAN22 * s + 76 * s);
     float ttl = 32 * s;
-    if (g_page) text(&g_f_ui, tx, ty - (int)(14 * s), "PC Settings  \xE2\x80\xBA  Controls", 14 * s, C_VIOLET, 2 * s);
-    text(&g_f_head, tx, ty + (int)(ttl * 0.78f), g_page ? "Controls" : "PC Settings", ttl, C_INK, 0);
+    if (g_page >= 2) text(&g_f_ui, tx, ty - (int)(14 * s), g_page == 3 ? "Controls  \xE2\x80\xBA  Rebind keys" : "Controls  \xE2\x80\xBA  Rebind buttons", 14 * s, C_VIOLET, 2 * s);
+    text(&g_f_head, tx, ty + (int)(ttl * 0.78f), "PC Settings", ttl, C_INK, 0);
+    /* the pages: tabs right of the title, between the names of the buttons that change page */
+    static const char *const pages[2] = {"Graphics", "Controls"};
+    const char *kl = g_fam == 4 ? "Q" : pad_name(RB_L), *kr = g_fam == 4 ? "E" : pad_name(RB_R);
+    int pb = ty + (int)(ttl * 0.78f);
+    float px1 = W - 50 * s - text_w(&g_f_uib, kr, 14 * s, 1 * s);
+    text(&g_f_uib, px1, pb, kr, 14 * s, C_MUTE, 1 * s);
+    for (int p = 1; p >= 0; p--) {
+        float w = text_w(&g_f_uib, pages[p], 20 * s, 0);
+        px1 -= w + 24 * s;
+        text(&g_f_uib, px1, pb, pages[p], 20 * s, p == (g_page != 0) ? C_INK : C_MUTE, 0);
+        if (p == (g_page != 0)) rect((int)px1, pb + (int)(7 * s), (int)w, (int)ceilf(2 * s), C_VIOLET, 1);
+        g_tab_r[p][0] = (int)(px1 - 12 * s); g_tab_r[p][1] = pb - (int)(26 * s); g_tab_r[p][2] = (int)(w + 24 * s); g_tab_r[p][3] = (int)(40 * s);
+    }
+    text(&g_f_uib, px1 - 24 * s - text_w(&g_f_uib, kl, 14 * s, 1 * s), pb, kl, 14 * s, C_MUTE, 1 * s);
     hgrad_a(tx, ty + (int)(ttl * 1.05f), (int)(190 * s), 1, C_VIOLET, C_VIOLET, 0.5f, 0.1f);
-    text(&g_f_ui, tx, ty + (int)(ttl * 1.05f + 22 * s), g_page ? "Each character keeps a layout." : "The game waits while this is open.", 15 * s, C_MUTE, 1 * s);
+    text(&g_f_ui, tx, ty + (int)(ttl * 1.05f + 22 * s), g_page == 3 ? "First and second key. Actions as in the game's Control Type A." : g_page == 2 ? "Each character keeps a layout." : "The game waits while this is open.", 15 * s, C_MUTE, 1 * s);
     /* the rows: a staircase down the diagonal, both ends stepping as the launcher's rows do; the last ends 50 from the edge */
     float band_y = H - 126 * s, top = nshow > 9 ? 136 * s : 200 * s, rowh = 50 * s;
     if (top + nshow * rowh > band_y - 40 * s) rowh = (band_y - 40 * s - top) / nshow;
@@ -727,10 +897,10 @@ static void draw_panel_words(int W, int H, float s) {
     float x0 = W - 50 * s - w0 - st * (nshow > 1 ? nshow - 1 : 0);
     float rpx = rowh * 0.46f, vpx = rowh * 0.44f;
     g_row_h = (int)rowh;
-    int y = (int)top, k = 0;
+    int y = (int)top, k = 0, ord = 0;
     for (int i = 0; i < NROW; i++) {
         g_row_y[i] = -1;
-        if (!row_on(i)) continue;
+        if (!row_on(i) || ord++ < g_scroll || k >= nshow) continue;
         g_row_y[i] = y;
         float left = x0 + k * st, width = w0;
         g_val_x0[i] = (int)(left + width - 232 * s); g_val_x1[i] = (int)(left + width - 22 * s); g_row_x0[i] = (int)left; g_row_x1[i] = (int)(left + width);
@@ -744,6 +914,23 @@ static void draw_panel_words(int W, int H, float s) {
         const char *v = val_name(i);
         float vx1 = left + width - 22 * s, vx0 = vx1 - 210 * s, vw = text_w(&g_f_uib, v, vpx, 0);
         Rgb vc = g_lock_why[i] ? C_MUTE : sel ? C_WHITE : C_VIOLET;
+        if (k_rows[i].apply == A_KB) {                     /* two boxes, the first key and the second; the chosen one outlined */
+            float gap = 8 * s, bw = (vx1 - vx0 - gap) / 2, bh = rowh * 0.72f, by = y + (rowh - bh) / 2;
+            for (int c = 0; c < 2; c++) {
+                float bx = vx0 + c * (bw + gap), kpx = vpx * 0.9f;
+                char lb[24];
+                int on = sel && g_kb_col == c, cap = i == g_cap && g_cap_col == c;
+                g_pill_x[i][c] = (int)bx;
+                if (cap) snprintf(lb, sizeof lb, "Press\xE2\x80\xA6"); else kb_vk_label(g_kb[k_rows[i].slot] >> c * 8, lb, sizeof lb);
+                float lw = text_w(&g_f_uib, lb, kpx, 0), a = on ? 1 : 0.35f;
+                if (lw > bw - 10 * s) { kpx *= (bw - 10 * s) / lw; lw = bw - 10 * s; }
+                rect((int)bx, (int)by, (int)bw, 1, vc, a); rect((int)bx, (int)(by + bh) - 1, (int)bw, 1, vc, a);
+                rect((int)bx, (int)by, 1, (int)bh, vc, a); rect((int)(bx + bw) - 1, (int)by, 1, (int)bh, vc, a);
+                text(&g_f_uib, bx + (bw - lw) / 2, (int)(by + bh / 2 + kpx * 0.34f), lb, kpx, vc, 0);
+            }
+            y += (int)rowh; k++;
+            continue;
+        }
         text(&g_f_uib, (vx0 + vx1) / 2 - vw / 2, base, v, vpx, vc, 0);
         if (!g_lock_why[i]) {
             text_a(&g_f_ui, vx0, base, "\xE2\x80\xB9", vpx * 1.25f, sel ? C_WHITE : C_VIOLET, 0, sel ? 1 : 0.55f);
@@ -752,10 +939,18 @@ static void draw_panel_words(int W, int H, float s) {
         if (row_restart(i)) disc(vx0 - 14 * s, base - rpx * 0.3f, 5 * s, C_RED, 0);
         y += (int)rowh; k++;
     }
+    g_bar_n = nall > nshow ? nall : 0;                     /* the scroll bar, right of the rows: where the shown ones are among all; a press on it goes there */
+    if (g_bar_n) {
+        int bx = (int)(W - 20 * s), bh = y - (int)top, bw = (int)ceilf(4 * s);
+        rect(bx, (int)top, bw, bh, C_INK, 0.15f);
+        rect(bx, (int)top + bh * g_scroll / nall, bw, bh * nshow / nall, C_VIOLET, 1);
+        g_bar[0] = bx - (int)(8 * s); g_bar[1] = (int)top; g_bar[2] = bw + (int)(16 * s); g_bar[3] = bh;
+    }
     /* the state of the chosen row, under the rows at the right */
     char st_txt[160] = "";
     Rgb sc = C_INK; int dot = 0;
     if (g_lock_why[g_sel] == 1) { snprintf(st_txt, sizeof st_txt, "Set by the environment variable %s", k_rows[g_sel].env); sc = C_MUTE; }
+    else if (g_lock_why[g_sel] == 3) { snprintf(st_txt, sizeof st_txt, "Borderless and fullscreen use the monitor's size"); sc = C_MUTE; }
     else if (g_lock_why[g_sel] == 2) { snprintf(st_txt, sizeof st_txt, "Set by profile = low in graphics.ini"); sc = C_MUTE; }
     else if (row_restart(g_sel)) { snprintf(st_txt, sizeof st_txt, "Saved; applies %s", k_rows[g_sel].apply == A_SCALE ? "when this panel closes" : "at the next start"); dot = 1; }
     else if (g_cur[g_sel] != g_start[g_sel]) snprintf(st_txt, sizeof st_txt, "Applied and saved");
@@ -767,7 +962,7 @@ static void draw_panel_words(int W, int H, float s) {
     }
     /* the message band: the chosen row's help, one line when it fits right of the stripe, else two; the hint band: the buttons */
     bands(W, H, s, C_BAND, 0.78f, C_FOOT, 0.94f);
-    const char *help = g_cap >= 0 ? "Press the button for this, on the pad. Esc leaves it as it is." : k_rows[g_sel].help;
+    const char *help = g_cap < 0 ? k_rows[g_sel].help : k_rows[g_cap].apply == A_KB ? "Press the key or mouse button for this. Esc leaves it as it is." : "Press the button for this, on the pad. Esc leaves it as it is.";
     float hpx = 20 * s, hw = text_w(&g_f_ui, help, hpx, 1.5f * s), bx = edge + (band_y + 26 * s) * TAN22 + 60 * s, bw = W - 40 * s - bx;
     if (hw <= bw) text(&g_f_ui, bx + (bw - hw) / 2, (int)(band_y + 26 * s + hpx * 0.35f), help, hpx, C_WHITE, 1.5f * s);
     else {
@@ -779,7 +974,7 @@ static void draw_panel_words(int W, int H, float s) {
     int fb = (int)(H - 37 * s + 7 * s);
     float fpx = 20 * s;
     text(&g_f_ui, edge + fb * TAN22 + 70 * s, fb, "F1  \xC2\xB7  Start + Select", 15 * s, C_MUTE, 1 * s);
-    const char *close = g_page && !g_direct ? "Back" : "Close";
+    const char *close = g_page >= 2 && !g_direct ? "Back" : "Close";
     float wc = hint_btn(0, fb, fpx, g_swap ? 1 : 0, "Change", C_INK, C_PEARL, C_INK, 0), wb = hint_btn(0, fb, fpx, g_swap ? 0 : 1, close, C_INK, C_PEARL, C_INK, 0), x = W - 60 * s - wc - 30 * s - wb;
     hint_btn(x, fb, fpx, g_swap ? 1 : 0, "Change", C_INK, C_PEARL, C_INK, 1);
     x += wc + 30 * s;
@@ -823,7 +1018,8 @@ static void draw_prep(int W, int H) {
             float dx = (x + 0.5f - 0.62f * W) / (0.55f * W), dy = (y + 0.5f - 0.48f * H) / (0.7f * H), d = sqrtf(dx * dx + dy * dy);
             put(x, y, d < 0.55f ? mix(c_in, c_mid, d / 0.55f) : mix(c_mid, c_out, d > 1 ? 1 : (d - 0.55f) / 0.45f), 1);
         }
-        wheel_still(&g_wheel_dark, 760 * s, 330 * s, 300 * s, 0.75f, NOCLIP);
+        wheel_still(&g_wheel_dark, 760 * s, 330 * s, 300 * s, 0.65f, NOCLIP);
+        soft_disc(760 * s, 330 * s, 125 * s, c_mid, 0.58f);      /* tame the bright white centre bloom behind the hub */
         float x_top = W - 200 * s;                             /* the pearl panel at the right, its stripe and rules */
         for (int j = 0; j < H; j++) { float e = x_top + j * TAN22; int i0 = (int)e; for (int i = i0; i < W; i++) put(i, j, mix(C_PEARL, C_PEARL_LO, (float)(i - i0) / (W - x_top)), i == i0 ? 1 - (e - i0) : 1); }
         for (int j = 0; j < H; j++) { float e = x_top - 40 * s + j * TAN22; hgrad((int)e, j, (int)(40 * s) + 1, 1, C_STRIPE0, C_STRIPE1); }
@@ -844,9 +1040,9 @@ static void draw_prep(int W, int H) {
         text(&g_f_ui, 60 * s, (int)(H - 30 * s), g_prep.info, 15 * s, C_LILAC, 1 * s);
         g_bg = malloc((size_t)W * H * 4); g_bg_w = W; g_bg_h = H;
         if (g_bg) memcpy(g_bg, g_px, (size_t)W * H * 4);
-        layer_clear(&g_hubs); g_to = &g_hubs; wheel_hub(&g_wheel_dark, 760 * s, 330 * s, 300 * s, 0.75f, NOCLIP); g_to = NULL;
+        layer_clear(&g_hubs); g_to = &g_hubs; wheel_hub(&g_wheel_dark, 760 * s, 330 * s, 300 * s, 0.28f, NOCLIP); g_to = NULL;
     } else memcpy(g_px, g_bg, (size_t)W * H * 4);
-    if (!g_gpu) { wheel_turn(&g_wheel_dark, 760 * s, 330 * s, 300 * s, 0.75f, 1, NOCLIP, anim_t()); layer_over(&g_hubs); }      /* else the renderer draws them over the numbers */
+    if (!g_gpu) { wheel_turn(&g_wheel_dark, 760 * s, 330 * s, 300 * s, 0.75f, NOCLIP, anim_t()); layer_over(&g_hubs); wheel_hands(760 * s, 330 * s, 300 * s, 0.65f, NOCLIP); }      /* else the renderer draws them over the numbers */
     /* the numbers */
     char t[64];
     float big = 84 * s, x = 72 * s;
@@ -866,7 +1062,7 @@ static void draw_prep(int W, int H) {
 /* the render thread (nvn_vk_draw.c): the first-start screen's numbers; reading: the game data is still being read */
 void pcmenu_prep_show(int pct, long long done, long long total, int eta, int reading, const char *info) {
     AcquireSRWLockExclusive(&g_lock);
-    if (!g_inited && fonts_init()) menu_init();
+    draw_ready();
     if (!g_prep.on || g_prep.pct != pct || g_prep.done != done || g_prep.total != total || g_prep.eta != eta || g_prep.reading != reading) g_ver++;
     g_prep.on = 1; g_prep.pct = pct; g_prep.done = done; g_prep.total = total; g_prep.eta = eta; g_prep.reading = reading;
     snprintf(g_prep.info, sizeof g_prep.info, "%s", info ? info : "");
@@ -897,36 +1093,58 @@ void pcmenu_hint(void) {                                   /* nnfs.c, a guest th
     }
     if (g_open || !ms || (shown && _stricmp(when, "always"))) return;
     shown = 1;
-    if (!g_inited) { AcquireSRWLockExclusive(&g_lock); if (!g_inited && fonts_init()) menu_init(); ReleaseSRWLockExclusive(&g_lock); }
-    if (!g_inited) return;
+    AcquireSRWLockExclusive(&g_lock); int ok = draw_ready(); ReleaseSRWLockExclusive(&g_lock);
+    if (!ok) return;
     g_hint_until = GetTickCount64() + (ULONGLONG)ms;
     printf("pcmenu: the game's pause menu opened: the hint is shown for %d s\n", ms / 1000);
     nvn_front_post_pcmenu();                               /* its pixels into the staging buffer; the game's presents copy them */
     if (getenv("WT_PCMENU_SHOT")) { HANDLE th = CreateThread(NULL, 0, hint_late_job, NULL, 0, NULL); if (th) CloseHandle(th); }      /* (writes the picture) */
 }
 
-/* render thread (nvn_vk_pcmenu.c): the panel (or the hint) for this window size, drawn again when something changed */
+/* The performance overlay (frame_time_overlay = on): display.c's last second at the top right, over the running game as
+ * the hint is (kind 2), which is shown instead of it while it is on. Drawn again only when its text changed. */
+static char g_perf[32];
+void pcmenu_perf(int fps, double ms) {
+    char t[sizeof g_perf];
+    snprintf(t, sizeof t, "%d fps  %.1f ms", fps, ms);
+    AcquireSRWLockExclusive(&g_lock);
+    if (strcmp(t, g_perf) && draw_ready()) { strcpy(g_perf, t); g_ver++; }
+    ReleaseSRWLockExclusive(&g_lock);
+}
+static int perf_on(void) { return g_perf[0] && gfx_options()->overlay; }
+static void draw_perf(int W, int H) {
+    float s = scale_of(W, H), px = 17 * s;
+    int pad = (int)(8 * s), w = (int)ceilf(text_w(&g_f_head, g_perf, px, 0)) + 2 * pad, h = (int)(26 * s);
+    alloc_panel(w, h);
+    if (!g_px) return;
+    g_rect[0] = W - w - pad; g_rect[1] = pad; g_rect[2] = w; g_rect[3] = h;
+    rect(0, 0, w, h, C_BAND, 1.0f);
+    text(&g_f_head, (float)pad, (int)(h * 0.72f), g_perf, px, C_LILAC, 0);
+}
+
+/* render thread (nvn_vk_pcmenu.c): the panel (or the hint / performance overlay) for this window size, drawn again when something changed */
 int pcmenu_is_open(void) { return g_open != 0; }
-int pcmenu_kind(void) { return g_open ? 1 : g_prep.on ? 3 : hint_on() ? 2 : 0; }      /* what is shown: the menu, the first-start screen, the hint */
+int pcmenu_kind(void) { return g_open ? 1 : g_prep.on ? 3 : hint_on() || perf_on() ? 2 : 0; }      /* what is shown: the menu, the first-start screen, the hint or performance overlay */
 int pcmenu_settled(void) { return pcmenu_kind() != 1 || (!g_close_at && GetTickCount64() - g_open_at >= 1000); }    /* the menu done opening (its slide, its rows): WT_PCMENU_SHOT waits for it */
 int pcmenu_visible(void) { return pcmenu_kind() != 0; }
 int pcmenu_panel_size(int W, int H, int r[4], unsigned *gen) {
     static int drawn_kind = -1;
     static ULONGLONG drawn_at;
-    int kind = pcmenu_kind();
-    if (!kind) return 0;
     AcquireSRWLockExclusive(&g_lock);
+    int kind = pcmenu_kind(), draw_k = kind == 2 && !hint_on() ? 4 : kind;      /* 4: the performance overlay (renderer's kind 2, its own drawing) */
+    if (!kind) { ReleaseSRWLockExclusive(&g_lock); return 0; }
     static ULONGLONG took = 33;
     ULONGLONG now = GetTickCount64();
-    int turn = !g_gpu && (kind == 1 || kind == 3) && now - drawn_at >= (took > 33 ? took : 33);     /* the wheel turns: up to 30 frames a second, never more than half a core (the GPU path turns it every frame) */
-    if (g_drawn_ver != g_ver || g_for_w != W || g_for_h != H || drawn_kind != kind || turn) {
-        if (kind == 1) draw_panel(W, H); else if (kind == 3) draw_prep(W, H); else draw_hint(W, H);
-        g_drawn_ver = g_ver; g_for_w = W; g_for_h = H; drawn_kind = kind; g_gen++; drawn_at = now;
+    int turn = !g_gpu && (draw_k == 1 || draw_k == 3) && now - drawn_at >= (took > 33 ? took : 33);     /* the wheel turns: up to 30 frames a second, never more than half a core (the GPU path turns it every frame) */
+    if (g_drawn_ver != g_ver || g_for_w != W || g_for_h != H || drawn_kind != draw_k || turn) {
+        if (draw_k == 1) draw_panel(W, H); else if (draw_k == 3) draw_prep(W, H); else if (draw_k == 4) draw_perf(W, H); else draw_hint(W, H);
+        g_drawn_ver = g_ver; g_for_w = W; g_for_h = H; drawn_kind = draw_k; g_gen++; drawn_at = now;
         took = GetTickCount64() - now;
     }
     memcpy(r, g_rect, sizeof g_rect); *gen = g_gen;
+    int ok = g_px != NULL ? kind : 0;
     ReleaseSRWLockExclusive(&g_lock);
-    return g_px != NULL;
+    return ok;
 }
 void pcmenu_panel_read(void *dst, int w, int h) {
     AcquireSRWLockExclusive(&g_lock);
@@ -966,13 +1184,14 @@ int pcmenu_gpu_scene(int W, int H, PcmSprite *out, int max, int *over_game) {
     PcmSprite hubs = {-1, 0, 0, (float)W, (float)H, 0, 1, 0, 0, NOCLIP, 0, NOCLIP, 0, 0, 0}, words = hubs;
     words.art = -2;
     if (kind == 3) {
-        wheel_turn(&g_wheel_dark, 760 * s, 330 * s, 300 * s, 0.75f, 1, NOCLIP, t);
+        wheel_turn(&g_wheel_dark, 760 * s, 330 * s, 300 * s, 0.75f, NOCLIP, t);
         if (g_emit_n < max) out[g_emit_n++] = hubs;
+        wheel_hands(760 * s, 330 * s, 300 * s, 0.65f, NOCLIP);
     } else {
         float wl[3], edge;
         panel_wheel(W, s, wl, &edge);
         if (!can) {
-            g_clip_right = 1; wheel_turn(&g_wheel, wl[0], wl[1], wl[2], 0.34f, 0, edge, t); g_clip_right = 0;
+            g_clip_right = 1; wheel_turn(&g_wheel, wl[0], wl[1], wl[2], 0.34f, edge, t); g_clip_right = 0;
             if (g_emit_n < max) out[g_emit_n++] = hubs;
             if (g_emit_n < max) out[g_emit_n++] = words;
         } else {
@@ -980,7 +1199,7 @@ int pcmenu_gpu_scene(int W, int H, PcmSprite *out, int max, int *over_game) {
             float open = g_close_at ? 1 - ease_out((float)(now - g_close_at) / PCM_CLOSE_MS) : ease_out((float)(now - g_open_at) / PCM_OPEN_MS);      /* 0 away .. 1 in place */
             float dx = (1 - open) * (W - edge), ex = edge + dx, fw = (float)W, fh = (float)H;
             emit(-3, dx, 0, fw, fh, 1, ex, 1, NOCLIP, 0, 0, 0);
-            g_clip_right = 1; wheel_turn(&g_wheel, wl[0] + dx, wl[1], wl[2], 0.34f, 0, ex, t); g_clip_right = 0;
+            g_clip_right = 1; wheel_turn(&g_wheel, wl[0] + dx, wl[1], wl[2], 0.34f, ex, t); g_clip_right = 0;
             emit(-1, dx, 0, fw, fh, 1, ex, 1, NOCLIP, 0, 0, 0);
             if (open >= 1 && !g_close_at) emit(-2, 0, 0, fw, fh, 1, edge, 1, NOCLIP, 0, 0, 0);
             else {                                 /* the rows one after another from the right, within the segment; the rest with it */
@@ -1017,6 +1236,49 @@ int pcmenu_layer_read(int which, void *dst, int w, int h) {          /* the laye
 
 /* ---------------------------------------------------------------- changes */
 static void add_work(LONG bit) { LONG o; do o = g_work; while (InterlockedCompareExchange(&g_work, o | bit, o) != o); }
+/* Assign or clear (vk == 0) one Primary (col 0) or Secondary (col 1) keyboard/mouse binding.
+ * Swaps on conflict so secondary menu keys (Enter / Backspace / Arrows) stay preserved when primary combat keys move. */
+static void kb_assign(int slot, int col, int vk) {
+    if (slot < 0 || slot >= 25 || (col != 0 && col != 1)) return;
+    vk &= 0xff;
+    int cur = g_kb[slot], p = cur & 0xff, s = (cur >> 8) & 0xff;
+    if (!vk) {
+        int next = col == 0 ? s : p;
+        if (next == cur) return;
+        if (!nnpad_kb_set(slot, next)) return;
+        kb_show();
+        printf("pcmenu: kb[%d] cleared slot %d -> 0x%04x (applied)\n", slot, col, next);
+        return;
+    }
+    if ((col == 0 && p == vk) || (col == 1 && s == vk)) return;
+    /* Self-swap primary <-> secondary if choosing the key already in this row's other slot */
+    if ((col == 0 && s == vk) || (col == 1 && p == vk)) {
+        int next = col == 0 ? (vk | (p << 8)) : (s ? (s | (vk << 8)) : vk);
+        if (!nnpad_kb_set(slot, next)) return;
+        kb_show();
+        printf("pcmenu: kb[%d] swapped primary/secondary -> 0x%04x (applied)\n", slot, next);
+        return;
+    }
+    int old_vk = col == 0 ? p : s;
+    /* Swap with any other action holding vk (preserving that action's other slot, e.g. menu Enter/Backspace) */
+    for (int j = 0; j < 25; j++) {
+        if (j == slot) continue;
+        int op = g_kb[j] & 0xff, os = (g_kb[j] >> 8) & 0xff;
+        if (op == vk) {
+            int rep = (old_vk && old_vk != os) ? old_vk : 0;
+            int onext = rep ? (rep | (os << 8)) : os;
+            nnpad_kb_set(j, onext);
+        } else if (os == vk) {
+            int rep = (old_vk && old_vk != op) ? old_vk : 0;
+            int onext = op ? (op | (rep << 8)) : rep;
+            nnpad_kb_set(j, onext);
+        }
+    }
+    int next = col == 0 ? (vk | (s << 8)) : (p ? (p | (vk << 8)) : vk);
+    if (!nnpad_kb_set(slot, next)) return;
+    kb_show();
+    { char lb[24]; printf("pcmenu: kb[%d] slot %d = %s (applied)\n", slot, col, kb_vk_label(vk, lb, sizeof lb)); }
+}
 static void set_value(int i, int k) {                    /* value k of row i: written, and applied where it can be */
     const Row *r = &k_rows[i];
     if (g_lock_why[i] || k < 0 || k >= row_count(i) || k == g_cur[i]) return;
@@ -1035,17 +1297,20 @@ static void set_value(int i, int k) {                    /* value k of row i: wr
         binds_show();
         return;
     }
-    else if (r->apply == A_PAGE) return;
+    else if (r->apply == A_PAGE || r->apply == A_KB_RESET) return;
+    else if (r->apply == A_MOUSE_CAM) ok = nnpad_mouse_cam_set(r->val[k]);
+    else if (r->apply == A_MOUSE_SENS) ok = nnpad_mouse_sens_set(r->val[k]);
+    else if (r->apply == A_MOUSE_INV) ok = nnpad_mouse_inv_set(r->val[k]);
     else ok = gfx_option_set(r->key, r->val[k]);
     if (!ok) return;
     g_cur[i] = k;
     switch (r->apply) {
-    case A_CUT: game_cutscene_fps = atoi(r->val[k]) == 60 ? 60 : 30; break;
     case A_MODEL: game_model_lod = k + 1; break;
     case A_HUD: game_hud_centre = !strcmp(r->val[k], "16:9"); break;
     case A_VSYNC: display_vsync_apply(); add_work(2); break;
-    case A_WINDOW: case A_SIZE: if (!display_window_apply()) g_nowin = 1; break;
-    case A_SAMPLER: add_work(1); break;
+    case A_WINDOW: if (g_lock_why[i + 1] != 1) g_lock_why[i + 1] = k ? 3 : 0;      /* the size row below: borderless and fullscreen take the monitor's */
+        /* fallthrough */
+    case A_SIZE: if (!display_window_apply()) g_nowin = 1; break;
     case A_SCALE: if (!g_open) add_work(4); break;         /* (the panel: when it closes) */
     default: break;
     }
@@ -1072,13 +1337,27 @@ static int nearest(int i, int dir, int wrap) {
 }
 static void change(int i, int dir, int wrap) {             /* wrap 0 (left / right): stops at the ends; 1 (A, a click): round */
     int n = row_count(i);
+    if (!n) return;                                        /* (a key row: its boxes are chosen, not stepped through) */
     if (k_rows[i].apply == A_BIND) wrap = 1;
     set_value(i, g_cur[i] < 0 ? nearest(i, dir, wrap) : wrap ? (g_cur[i] + dir + n) % n : g_cur[i] + dir);
 }
 static ULONGLONG g_cap_t;
 static int g_cap_armed;
 static int activate(int i, int dir) {                      /* A or a click on a row; 1 = it took the press and the row's value is not what changes */
-    if (k_rows[i].apply == A_PAGE) { page_go(1); return 1; }
+    if (k_rows[i].apply == A_PAGE) { page_go(k_rows[i].slot); return 1; }
+    if (k_rows[i].apply == A_KB) { g_cap = i; g_cap_col = g_kb_col; g_cap_t = GetTickCount64(); g_cap_armed = 0; return 1; }
+    if (k_rows[i].apply == A_KB_RESET) {
+        if (!g_quit_ask) { g_quit_ask = 1; return 1; }
+        g_quit_ask = 0;
+        if (nnpad_kb_reset()) { kb_show(); printf("pcmenu: keyboard and mouse reset to the defaults\n"); }
+        return 1;
+    }
+    if (k_rows[i].apply == A_QUIT) {
+        if (!g_quit_ask) { g_quit_ask = 1; return 1; }
+        printf("pcmenu: Quit to desktop chosen\n");
+        display_quit();                                    /* the window thread sets g_display_close: this panel closes, and nn::oe decides as for the window */
+        return 1;
+    }
     if (k_rows[i].apply == A_BIND) { g_cap = i; g_cap_t = GetTickCount64(); g_cap_armed = 0; return 1; }
     change(i, dir, 1);
     return 0;
@@ -1105,7 +1384,7 @@ void pcmenu_key_set(const char *key, const char *val) {
     int was = g_cur[i];
     set_value(i, find_val(i, val));
     if (g_cur[i] != was) g_ver++;
-    else if (g_lock_why[i]) printf("pcmenu: %s is set by %s: not changed\n", key, g_lock_why[i] == 1 ? k_rows[i].env : "profile = low");
+    else if (g_lock_why[i]) printf("pcmenu: %s is set by %s: not changed\n", key, g_lock_why[i] == 1 ? k_rows[i].env : g_lock_why[i] == 3 ? "the display mode" : "profile = low");
     ReleaseSRWLockExclusive(&g_lock);
     if (g_work && !g_open) nvn_front_post_pcmenu();        /* (outside the lock: the job takes it, and this may wait for room in the queue) */
 }
@@ -1126,61 +1405,78 @@ static void mouse_at(int *x, int *y, int *down) {          /* window pixels; -1 
 }
 static DWORD WINAPI menu_thread(LPVOID arg) {
     (void)arg;
-    int prev_dir = 0, prev_ok = 1, prev_back = 1, prev_click = 1, rep_at = 0, mx0 = -2, my0 = -2;
+    int prev_dir = 0, prev_ok = 1, prev_back = 1, prev_tab = 1, prev_click = 1, prev_del = 1, rep_at = 0, mx0 = -2, my0 = -2;
     ULONGLONG t_dir = 0;
     float sens; int inv;
     display_mouse_want(0);                                 /* the cursor back for the menu (the mouse camera lets it go) */
+    display_mouse_wheel_take();                            /* (what the wheel did in the game is not the menu's) */
     while (g_open && !g_display_close) {
         uint64_t b; int lx, ly, mx, my, md;
         nnhid_menu_read(&b, &lx, &ly, g_swap);
-        enum { BA = 1 << 0, BB = 1 << 1, BPLUS = 1 << 10, BMINUS = 1 << 11, BLEFT = 1 << 12, BUP = 1 << 13, BRIGHT = 1 << 14, BDOWN = 1 << 15 };
+        enum { BA = 1 << 0, BB = 1 << 1, BL = 1 << 6, BR = 1 << 7, BPLUS = 1 << 10, BMINUS = 1 << 11, BLEFT = 1 << 12, BUP = 1 << 13, BRIGHT = 1 << 14, BDOWN = 1 << 15 };
         int up = (b & BUP) || ly > 16000 || nnhid_menu_key(VK_UP), down = (b & BDOWN) || ly < -16000 || nnhid_menu_key(VK_DOWN);
         int left = (b & BLEFT) || lx < -16000 || nnhid_menu_key(VK_LEFT), right = (b & BRIGHT) || lx > 16000 || nnhid_menu_key(VK_RIGHT);
         int ok = (b & BA) || nnhid_menu_key(VK_RETURN) || nnhid_menu_key(VK_SPACE);
         int back = (b & BB) || nnhid_menu_key(VK_ESCAPE) || nnhid_menu_key(VK_BACK) || nnhid_menu_key(VK_F1) || (b & (BPLUS | BMINUS)) == (BPLUS | BMINUS);
+        int tab = (b & (BL | BR)) || nnhid_menu_key('Q') || nnhid_menu_key('E');      /* two pages: either way is the other one */
+        int del = nnhid_menu_key(0x2E), wheel = display_mouse_wheel_take();      /* Del: a key row's chosen box is emptied */
         int dir = up ? 1 : down ? 2 : left ? 3 : right ? 4 : 0;
         ULONGLONG now = GetTickCount64();
-        if (g_cap >= 0) {                                  /* a row waits: only the pad counts, and what is down now has to go up first */
-            uint32_t p = nnhid_menu_pad();
-            int esc = nnhid_menu_key(VK_ESCAPE);
-            g_cap_armed |= !p;
+        if (g_cap >= 0) {                                  /* a row waits: only its device counts (the pad, or keys and mouse buttons), and what is down now has to go up first */
+            int kb = k_rows[g_cap].apply == A_KB, esc = nnhid_menu_key(VK_ESCAPE);
+            uint32_t p = kb ? (uint32_t)nnhid_menu_any_vk() : nnhid_menu_pad();
+            g_cap_armed |= !p && !esc;
             if (esc || now - g_cap_t > 8000 || (g_cap_armed && p)) {
                 AcquireSRWLockExclusive(&g_lock);
-                if (!esc && p) { int k = 0; while (!(p >> k & 1)) k++; set_value(g_cap, k); }
+                if (!esc && p && kb) kb_assign(k_rows[g_cap].slot, g_cap_col, (int)p);
+                else if (!esc && p) { int k = 0; while (!(p >> k & 1)) k++; set_value(g_cap, k); }
                 g_cap = -1; g_ver++;
                 ReleaseSRWLockExclusive(&g_lock);
             }
-            dir = 0; ok = back = prev_ok = prev_back = 1;  /* (the press that ends it does nothing else) */
+            ok = back = tab = del = prev_ok = prev_back = prev_tab = prev_del = prev_click = 1; wheel = 0;      /* (the press that ends it does nothing else) */
+            if (g_cap >= 0) dir = 0; else { prev_dir = dir; rep_at = 0; }      /* (an arrow that was taken moves nothing while it stays down) */
         }
         int step = dir && (dir != prev_dir || (rep_at && now >= t_dir + (ULONGLONG)rep_at));
         if (dir != prev_dir) { t_dir = now; rep_at = 380; } else if (step) { t_dir = now; rep_at = 90; }
         prev_dir = dir;
         mouse_at(&mx, &my, &md);
         AcquireSRWLockExclusive(&g_lock);
-        int was_sel = g_sel, was_cur[NROW];
+        int was_sel = g_sel, was_cur[NROW], was_col = g_kb_col;
         memcpy(was_cur, g_cur, sizeof g_cur);
         if (step && (dir == 1 || dir == 2)) { do g_sel = (g_sel + (dir == 1 ? NROW - 1 : 1)) % NROW; while (!row_on(g_sel)); }
-        if (step && (dir == 3 || dir == 4)) change(g_sel, dir == 3 ? -1 : 1, 0);
+        for (int n = wheel < 0 ? -wheel : wheel; n > 0; n--)      /* the wheel: a row a notch, stopping at the ends */
+            for (int i = g_sel + (wheel < 0 ? 1 : -1); i >= 0 && i < NROW; i += wheel < 0 ? 1 : -1) if (row_on(i)) { g_sel = i; break; }
+        if (step && (dir == 3 || dir == 4) && k_rows[g_sel].apply == A_KB) g_kb_col = dir == 4;
+        else if (step && (dir == 3 || dir == 4)) change(g_sel, dir == 3 ? -1 : 1, 0);
+        if (del && !prev_del && k_rows[g_sel].apply == A_KB) { kb_assign(k_rows[g_sel].slot, g_kb_col, 0); g_ver++; }
         if (ok && !prev_ok) { activate(g_sel, 1); g_ver++; }
+        if (tab && !prev_tab) { page_go(!g_page); g_ver++; }      /* (from the buttons: Graphics) */
         int px = mx - g_rect[0], py = my - g_rect[1], click = md && !prev_click;
         if (mx >= 0 && (mx != mx0 || my != my0 || click) && px >= 0 && px < g_pw && py >= 0 && py < g_ph) {      /* the mouse: hover chooses, a click changes */
             for (int i = 0; i < NROW; i++)                 /* a row's own span: the panel covers the window, its rows step down the diagonal */
                 if (g_row_y[i] >= 0 && py >= g_row_y[i] && py < g_row_y[i] + g_row_h && px >= g_row_x0[i] && px < g_row_x1[i] && g_cap < 0) {
                     g_sel = i;
+                    if (k_rows[i].apply == A_KB && px >= g_pill_x[i][0]) g_kb_col = px >= g_pill_x[i][1];
                     if (click && px >= g_val_x0[i] - g_row_h) { activate(i, px < g_val_x0[i] + g_row_h ? -1 : 1); g_ver++; break; }
                 }
+            if (md && g_bar_n && g_cap < 0 && px >= g_bar[0] && px < g_bar[0] + g_bar[2] && py >= g_bar[1] && py < g_bar[1] + g_bar[3])
+                for (int i = 0, o = 0, want = (py - g_bar[1]) * g_bar_n / g_bar[3]; i < NROW; i++) if (row_on(i) && o++ == want) g_sel = i;
+            for (int p = 0; p < 2; p++)
+                if (click && p != g_page && px >= g_tab_r[p][0] && px < g_tab_r[p][0] + g_tab_r[p][2] && py >= g_tab_r[p][1] && py < g_tab_r[p][1] + g_tab_r[p][3]) { page_go(p); g_ver++; }
             if (click && px >= g_close_r[0] && px < g_close_r[0] + g_close_r[2] && py >= g_close_r[1] && py < g_close_r[1] + g_close_r[3]) back = 1, prev_back = 0;
         }
         mx0 = mx; my0 = my;
-        if (g_sel != was_sel || memcmp(was_cur, g_cur, sizeof g_cur)) g_ver++;
+        if (g_sel != was_sel) g_quit_ask = 0;              /* asked on another row since: from the start */
+        if (g_sel != was_sel || g_kb_col != was_col || memcmp(was_cur, g_cur, sizeof g_cur)) g_ver++;
         ReleaseSRWLockExclusive(&g_lock);
-        if (g_log && (step || (ok && !prev_ok) || (back && !prev_back) || click)) printf("pcmenu: input: %s%s%s%s -> row %d (%s)\n", step ? (dir == 1 ? "up " : dir == 2 ? "down " : dir == 3 ? "left " : "right ") : "", ok && !prev_ok ? "A " : "", back && !prev_back ? "B " : "", click ? "click " : "", g_sel, k_rows[g_sel].key);
-        prev_ok = ok; prev_click = md;
+        if (g_log && (step || (ok && !prev_ok) || (back && !prev_back) || (tab && !prev_tab) || click)) printf("pcmenu: input: %s%s%s%s%s -> row %d (%s)\n", step ? (dir == 1 ? "up " : dir == 2 ? "down " : dir == 3 ? "left " : "right ") : "", ok && !prev_ok ? "A " : "", back && !prev_back ? "B " : "", tab && !prev_tab ? "page " : "", click ? "click " : "", g_sel, k_rows[g_sel].key);
+        prev_ok = ok; prev_click = md; prev_tab = tab; prev_del = del;
         if (back && !prev_back && !g_close_at) {
-            if (!g_page || g_direct) { g_close_at = now; g_ver++; }      /* the closing plays (PCM_CLOSE_MS); the game goes on after it */
+            if (g_page < 2 || g_direct) { g_close_at = now; g_ver++; }      /* the closing plays (PCM_CLOSE_MS); the game goes on after it */
             else {
                 AcquireSRWLockExclusive(&g_lock);
-                page_go(0); g_ver++;
+                int from = g_page;
+                page_go(1); g_sel = row_of(from == 3 ? "kb_controls" : "controls"); g_ver++;
                 ReleaseSRWLockExclusive(&g_lock);
             }
         }
@@ -1212,9 +1508,9 @@ static void menu_open(const char *why, int controls, int ch) {
     g_fam = nnpad_button_prompts();
     g_letter = nnpad_prompts_by_letter();
     g_open_at = GetTickCount64(); g_close_at = 0;
-    g_ch = ch; g_direct = controls;
+    g_ch = ch;
     binds_load();
-    page_go(controls);
+    page_go(controls ? 2 : 0); g_direct = controls;
     g_ver++;
     ReleaseSRWLockExclusive(&g_lock);
     InterlockedExchange(&g_guest_frozen, 1);               /* the game stops at its next SDK call (hostrt.c) */

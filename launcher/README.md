@@ -2,7 +2,9 @@
 
 One window for setting up, building and playing: it checks your dump, runs the build with live progress, lists mods,
 edits `config/graphics.ini`, and then starts the game in the same window. C++17, SDL3 and
-[RmlUi](https://github.com/mikke89/RmlUi) on SDL's GPU API. Linux and Windows.
+[RmlUi](https://github.com/mikke89/RmlUi) on SDL's GPU API. Linux and Windows; on macOS it builds (Homebrew's `sdl3`
+and `freetype`), draws its screens with Metal, starts the game as `build/witch-time-game`, as on Windows, and is also
+put in a bundle, `build/Witch Time.app` (`macos/make_app.sh`); `--play` was run there, the screens were not tried by hand.
 
 ## Build
 
@@ -25,7 +27,8 @@ The screens are in `launcher/ui` (RML and RCSS) and are read at start, so they c
 ## Releases
 
 `.github/workflows/release.yml` builds the launcher on Ubuntu 22.04 with SDL3 (`release-3.4.18`). Pushing a tag such
-as `v0.1.0` publishes a release with `WitchTime-<tag>-linux-x86_64.tar.gz`: the repository source plus
+as `v0.1.0` publishes a release with `WitchTime-<tag>-linux-x86_64.tar.gz` (and `-linux-aarch64`, built the same way
+on an ARM runner and never run on a device): the repository source plus
 `build/witch-time`, the `libSDL3.so.0` it uses, `build/wtbuild` (the build tool, `tools/wtbuild`), the runtime built
 in CI (`prebuilt/`, with FFmpeg) and clang + lld (`deps/llvm`). Unpack it and run `./witch-time`. Building the game then
 needs only a Vulkan driver and OpenGL from the system ("Build (Linux)" in the main README). Running the
@@ -34,7 +37,8 @@ workflow by hand only builds the archive and keeps it as a workflow artifact.
 The same tag also publishes `WitchTime-<tag>-windows-x86_64.zip`, cross-built on Ubuntu with llvm-mingw and then tested
 on a Windows runner (`wtbuild smoke` against the runtime it ships): `witch-time.exe`, `build\witch-time.exe`, `SDL3.dll`,
 `build\wtbuild.exe`, the runtime (`prebuilt\`, with FFmpeg) and LLVM's Windows clang + lld (`deps\llvm`). It needs only a Vulkan
-driver ("Build (Windows)" in the main README).
+driver ("Build (Windows)" in the main README). `WitchTime-<tag>-macos-arm64.tar.gz` has the launcher, its bundle and
+the build tool only ("Build (macOS)").
 
 ## How it works
 
@@ -43,17 +47,18 @@ driver ("Build (Windows)" in the main README).
   progress. Stop sends SIGTERM (on Windows it ends the build's job object); the next build resumes.
 - **Button hints.** The footer shows the game's own prompts (`gen:glyph`, drawn by `runtime/prompt_art.h`): those of the
   device used last, or of `button_prompts` in `config/controllers.ini` when that names one (read at start).
-- **Mods.** Listed with `wtbuild mods-tree`; switches are written to `config/mods.ini` (the rules: `tools/wtbuild/README.md`, "Mods"). Code mods need a rebuild
-  from the mods step, data mods apply at the next start.
+- **Mods.** Built-in runtime mods plus mods from `mods/` listed with `wtbuild mods-tree`; switches are written to `config/mods.ini` (the rules: `tools/wtbuild/README.md`, "Mods"). Code mods need a rebuild
+  from the mods step, built-in and data mods apply at the next start.
 - **Converted textures.** After a build that succeeds, `wtbuild textures` (#54) runs on the build screen unless `bc7_textures`
   is off or the drive lacks the room, which the screen says. It can be stopped; Settings shows its size and continues it.
   Remove sets `bc7_textures = off`, which later builds respect, and deletes `build/cache/bc7`.
+  Turn off / Turn on (#136) only writes the key and keeps the folder: on a hard disk the pack's reads starve the game's own loading.
 - **Play in the same window.** The runtime link step also makes `build/libwitchtime.so`. The launcher loads it, hands its
   SDL window over (SDL global property `witchtime.window`, which `runtime/display.c` adopts) and calls `wt_host_main`.
   When the game exits through `ExitProcess`, `plat_exit_hook` starts the launcher again (`witch-time --returned
   <code>`), unless the player closed the window or it was started with `--play`. If `libwitchtime.so` is missing or fails to load, the launcher hides its
   window and runs `build/witch-time-game` instead. On Windows the game always runs that way, as
-  `build\witch-time-game.exe` with its own window. Either way the game's output goes to `build/run/witch-time-game.log`.
+  `build\witch-time-game.exe` with its own window. Either way the game's output goes to `build/run/witch-time-game.log` (the picture book's program: `witch-time-book.log`, so Bayonetta 3 starting again does not replace it), and the four runs before stay beside it as `witch-time-game.1.log` to `.4.log`. With a data folder (`--data <folder>`, or RecompLauncher's) the logs are in its `logs/`.
 - **Updates.** A release build (`WT_VERSION` `vX.Y.Z`) asks GitHub for the latest release at start and, if it is
   newer, offers "Update to vX.Y.Z" on the title menu. That downloads this platform's archive with the system's `curl`,
   checks it against the SHA-256 digest GitHub lists for it (`build/wtbuild sha256`), unpacks it with `tar` (Windows 10 and 11 ship
@@ -67,7 +72,10 @@ driver ("Build (Windows)" in the main README).
   waits for the update check (up to 5 s): when a newer release is out, the launcher stays open and offers it, and Play
   there still ends with the game. It also stays when the game is not built yet, or was built by another release (the
   build screen). On Windows the top-level `witch-time.exe` waits for `build\witch-time.exe` and ends with it, so those
-  launchers see the game running (#143).
+  launchers see the game running (#143). Settings, Display, Desktop shortcut writes a shortcut that does this
+  (`create_shortcut` in `src/platform.cpp`): `Witch Time.lnk` on the Windows desktop, `witchtime.desktop` in the Linux
+  application menu and on the desktop. Its icon (`win32/witch-time.ico`, `ui/img/icon.png`) is the wheel's dark layers
+  inside the lettered ring, with the hands, on the indigo ground.
 - **Input.** Mouse, keyboard (arrows, Enter, Escape) and controllers (d-pad or stick, A/Cross select, B/Circle back;
   left and right change a setting).
 

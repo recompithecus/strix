@@ -57,6 +57,7 @@ typedef struct { DWORD style, dwExtendedStyle; short x, y, cx, cy; WORD id; } DL
 #define WM_LBUTTONDOWN 0x201u
 #define WM_RBUTTONDOWN 0x204u
 #define WM_MBUTTONDOWN 0x207u
+#define WM_MOUSEWHEEL 0x20Au
 #define WM_XBUTTONDOWN 0x20Bu
 #define WM_APP 0x8000u
 #define HTCLIENT 1
@@ -150,9 +151,20 @@ SHORT GetAsyncKeyState(int vk);
 #define LoadImageA(...) ((HANDLE)NULL)
 #define GetSystemMetrics(i) 0
 /* the critical-section fields the lock diagnostics print, on glibc's mutex */
+#ifdef __ANDROID__
+/* bionic's pthread_mutex_internal_t (64-bit): state (type, counter, locked bits) then owner_tid. Diagnostics only. */
+#define OwningThread __private[1]
+#define RecursionCount __private[0]
+#define LockCount __private[0]
+#elif defined(__APPLE__)
+#define OwningThread __sig & 0                /* macOS's mutex does not show its owner: nobody (diagnostics only) */
+#define RecursionCount __sig & 0
+#define LockCount __sig & 0
+#else
 #define OwningThread __data.__owner
 #define RecursionCount __data.__count
 #define LockCount __data.__lock
+#endif
 
 /* ---------------------------------------------------------------- keyboard and raw mouse input (display.c answers on SDL3) */
 #define VK_LBUTTON 0x01

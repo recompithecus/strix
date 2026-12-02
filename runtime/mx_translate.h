@@ -56,6 +56,15 @@ typedef struct {
      * gl_VertexIndex / gl_InstanceIndex - gl_BaseInstance; gl_PointCoord.y flipped (the viewport is flipped by the back end);
      * gl_PointSize is always the push constant's (the OpenGL path never enables program point size). */
     int target;
+    int no_int64;                    /* Vulkan: the GPU has no shaderInt64 (Adreno): 64-bit integer ops in 32-bit halves */
+    int no_switch;                   /* the jump dispatcher as an if-chain, not a switch (Qualcomm's compiler gets the switch wrong) */
+    int fs_test;                     /* TEST ONLY: fragment stages of a kind end at once with a flat colour: 1 those with a quad shuffle, 2 those with a step back, 3 the others that write a colour, 4 all */
+    int no_wave;                     /* fragment SHFL: each pixel runs the dispatcher by itself (its quad mates are read where it stands), not the whole wave together (issue 66): for a GPU on which the wave loop is slow */
+    int seq_all;                     /* every fragment stage with only forward jumps runs its blocks in order (else only chains of 16 blocks and more): no dispatcher loop for a phone's GPU; stages with jumps back get loops on every GPU (issue 257) */
+    int cb_ubo;                      /* Vulkan: the constant buffers are uniform blocks of uvec4 (std140), not storage blocks of uint: an Adreno reads those far faster in a vertex stage */
+    int no_fc;                       /* Vulkan: no SignedZeroInfNanPreserve execution mode (the driver does not offer it for 32-bit floats) */
+    int nan_exact;                   /* Vulkan: the GPU's min / max / clamp are not known to answer NaN as Maxwell does (FMNMX gives the
+                                      * other operand, .SAT gives 0): spelled out with isnan (Adreno) */
     unsigned tex_base;
     /* vertex stage: generic outputs to declare (and leave at (0, 0, 0, 1)) although the code never writes them: the inputs
      * of the fragment stage it is paired with. Vulkan requires every fragment input to have a vertex output
@@ -73,6 +82,17 @@ typedef struct {
     /* [issue 26] graphics stages: jumps back allowed before the stage is ended (0 = MX_LOOP_MAX of mx_translate.c); a fragment
      * stage ended that way writes magenta, so a picture shows the pixels whose loop ran away. */
     unsigned loopdebug;
+    /* Motion vectors (vertex stage, target 1): constant buffers (bit n = buffer n, 3 and up) that also get a block "uint mxpN[]"
+     * at set 0, binding prev_base + n, for last frame's contents. The code then runs twice: once reading those blocks, its
+     * gl_Position kept in the output "vec4 mx_prev" (location MxOut.prev_loc), then as always. 0 = the text exactly as before. */
+    uint32_t prev_cbufs;
+    unsigned prev_base;
+    /* [witchtime] target 1, a stage other than fragment and compute, on a GPU without subgroup operations in that stage
+     * (Metal has them in fragment, compute and tessellation control stages only: MoltenVK refuses a tessellation
+     * evaluation stage with a shuffle, and its draws were left out). The stage is then a warp of one lane, lane 0: a
+     * shuffle gives the lane's own value, a vote its own predicate. 0 = the text exactly as before.
+     * [issue 207] Also set for the tessellation stages of every GPU (nvn_vk_m4.c vk_lone_lane). */
+    int lone_lane;
 } MxIn;
 
 typedef struct {
@@ -91,7 +111,14 @@ typedef struct {
     /* target 1: the samplers the text declares in set 1 (the back end binds a view of that type, or a dummy of that type) */
     struct { uint8_t unit, shadow; uint16_t binding; char type[24]; } smp[64];
     int nsmp;
+    uint32_t prev_cbufs;             /* the buffers of MxIn.prev_cbufs the code reads; 0: no previous position (none read, the code stores, or no free location) */
+    int prev_loc;                    /* location of mx_prev when prev_cbufs is not 0 */
+    int early_tests;                 /* fragment: 0 none; 1 early fragment tests asked for (WT_VK_EARLYZ); 2 asked for, and the code writes
+                                     * frag0 / has the alpha test's discard: right only while neither alpha test nor alpha-to-coverage can discard */
 } MxOut;
+/* MxIn.force_out of a FRAGMENT stage (not used there otherwise): the variant for draws whose alpha test or alpha-to-coverage
+ * can discard, translated without early fragment tests (nvn_vk_draw.c draw_prepare) */
+#define MX_FO_NO_EARLY 0x80000000u
 
 /* Returns 1 on success. out->glsl must be freed by the caller. */
 int mx_translate(const MxIn *in, MxOut *out);

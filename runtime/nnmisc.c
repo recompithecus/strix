@@ -15,10 +15,12 @@
 #include <stdlib.h>
 #include <malloc.h>
 #include <setjmp.h>
+#include "native.h"
 #include <windows.h>
 #include <wincrypt.h>
 #include "runtime.h"
 #include "hostrt.h"
+#include "gfx_options.h"
 #include "image_layout.h"          /* GUEST_RO_END: the start of main's data segment */
 
 #pragma comment(lib, "advapi32.lib")
@@ -101,7 +103,30 @@ typedef struct {
     uint64_t import_from;
 } JmpRec;
 
+/* [witchtime] main's own code in place (native.c): a real setjmp, as the console's. The guest's callee-saved registers go
+ * into its own jmp_buf (0x138 bytes there: x19..x30, sp, d8..d15 take 0xa8); longjmp puts them back and the call returns
+ * where setjmp did, with its value. No call-site pattern: Bayonetta 3's 14 sites are not the one above. */
+static int native_jmp(Ctx *c, int jump) {
+    if (!wt_native_on()) return 0;
+    uint64_t b = A0;
+    if (!jump) {
+        for (int i = 0; i < 12; i++) wr64(b + 8 * i, c->x[19 + i]);
+        wr64(b + 96, c->x[31]);
+        for (int i = 0; i < 8; i++) wr64(b + 104 + 8 * i, c->v[8 + i].d[0]);
+        c->x[0] = 0;
+        return 1;
+    }
+    uint32_t value = (uint32_t)c->x[1];
+    for (int i = 0; i < 12; i++) c->x[19 + i] = rd64(b + 8 * i);
+    c->x[31] = rd64(b + 96);
+    for (int i = 0; i < 8; i++) { c->v[8 + i].d[0] = rd64(b + 104 + 8 * i); c->v[8 + i].d[1] = 0; }
+    c->x[0] = value ? value : 1;
+    wt_native_resume(c->x[30]);
+    return 1;
+}
+
 static void c_setjmp(Ctx *c) {
+    if (native_jmp(c, 0)) return;
     Ctx *volatile cc = c;
     volatile uint64_t buf = A0;
     uint64_t site = c->x[30];                             /* the instruction after the bl */
@@ -135,6 +160,7 @@ static void c_setjmp(Ctx *c) {
 }
 
 static void c_longjmp(Ctx *c) {
+    if (native_jmp(c, 1)) return;
     if (!A0 || rd64(A0) != JMP_MAGIC)
         fatal(c, "longjmp: jmp_buf %llx was not filled by a setjmp that is still active", (unsigned long long)A0);
     JmpRec *r = (JmpRec *)(uintptr_t)rd64(A0 + 8);
@@ -267,11 +293,8 @@ static void oe_GetCurrentFocusState(Ctx *c) { oe_track_focus(); RET(g_oe_focus_s
 static void oe_SetFocusHandlingMode(Ctx *c) { g_oe_focus_mode = (int)(uint32_t)A0; g_oe_focus_recheck = 1; oe_track_focus(); }               /* 0 SuspendHomeSleep, 1 NoSuspend, 2 SuspendHomeSleepNotify, 3 AlwaysSuspend */
 static void oe_SetOperationModeChangedNotificationEnabled(Ctx *c) { g_oe_opmode_notify = (int)(A0 & 1); }
 
-/* ---------------------------------------------------------------- nn::settings
- * [doc] nn::settings::Language values and their codes (switchbrew "Settings services"); the
- * order agrees with what nnsdk.c already uses (4 = "it"). LanguageCode is 8 chars, returned in x0. */
-static const char *const g_language_codes[] = {"ja", "en-US", "fr", "de", "it", "es", "zh-CN", "ko", "nl", "pt", "ru",
-                                               "zh-TW", "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR"};
+/* ---------------------------------------------------------------- nn::settings */
+#include "language_pick.h"      /* g_language_codes, language_pick */
 static uint64_t language_code(uint32_t lang) {
     uint64_t v = 0;
     if (lang < sizeof g_language_codes / sizeof g_language_codes[0]) memcpy(&v, g_language_codes[lang], strlen(g_language_codes[lang]));
@@ -292,21 +315,19 @@ static void settings_CodeEqualsLanguage(Ctx *c) {         /* operator==(const La
     settings_LanguageEqualsCode(c);
 }
 /* nn::oe::GetDesiredLanguage: the language the application should use = the system language when the application
- * supports it, otherwise the system's choice among the supported ones. The system language here is the Windows
- * display language of the user. Languages this game ships (its message files): ja, en-US, en-GB, fr, fr-CA, de, it,
- * es, es-419, zh-Hans, zh-Hant, ko, ru; anything else gives en-US (NOT VERIFIED: the console decides from the
- * supported-language mask of the application's control data, which was not read here). nl and pt have message files
- * but their text is empty (no subtitles, blank menus: issue #16), so they give en-US too.
- * WT_LANGUAGE=<code> overrides (for example WT_LANGUAGE=en-US). */
+ * supports it, otherwise the system's choice among the supported ones (language_pick.h). The system language here is
+ * the Windows display language of the user. WT_LANGUAGE=<code> overrides graphics.ini language, which overrides auto. */
 static uint64_t desired_language(void) {
     static uint64_t cached;
-    static const char *const supported[] = {"ja", "en-US", "en-GB", "fr", "fr-CA", "de", "it", "es", "es-419", "zh-Hans", "zh-Hant", "ko", "ru"};
     if (cached) return cached;
-    char name[LOCALE_NAME_MAX_LENGTH * 3] = "", pick[16] = "en-US";
+    char name[LOCALE_NAME_MAX_LENGTH * 3] = "", pick[16];
     const char *env = getenv("WT_LANGUAGE");
+    const char *opt = gfx_options()->language;
+    const char *src = "system display language";
     wchar_t wname[LOCALE_NAME_MAX_LENGTH] = L"";
     ULONG count = 0, size = 0;
-    if (env && env[0]) snprintf(name, sizeof name, "%s", env);
+    if (env && env[0]) { snprintf(name, sizeof name, "%s", env); src = "WT_LANGUAGE"; }
+    else if (opt && opt[0]) { snprintf(name, sizeof name, "%s", opt); src = "graphics.ini language"; }
     else {
         /* the display language of the user interface, not the regional format */
         wchar_t list[512];
@@ -315,21 +336,10 @@ static uint64_t desired_language(void) {
         else GetUserDefaultLocaleName(wname, LOCALE_NAME_MAX_LENGTH);
         WideCharToMultiByte(CP_UTF8, 0, wname, -1, name, sizeof name, NULL, NULL);
     }
-    int exact = 0;
-    for (size_t i = 0; i < sizeof supported / sizeof supported[0]; i++) if (!_stricmp(name, supported[i])) { strcpy(pick, supported[i]); exact = 1; }
-    if (!exact) {
-        if (!_strnicmp(name, "zh", 2)) strcpy(pick, strstr(name, "TW") || strstr(name, "HK") || strstr(name, "MO") || strstr(name, "Hant") ? "zh-Hant" : "zh-Hans");
-        else if (!_strnicmp(name, "en", 2)) strcpy(pick, !_stricmp(name, "en-US") || !_stricmp(name, "en-CA") ? "en-US" : "en-GB");
-        else if (!_strnicmp(name, "fr", 2)) strcpy(pick, !_stricmp(name, "fr-CA") ? "fr-CA" : "fr");
-        else if (!_strnicmp(name, "es", 2)) strcpy(pick, !_stricmp(name, "es-ES") || !_stricmp(name, "es") ? "es" : "es-419");
-        else {
-            char two[3] = {name[0], name[1], 0};
-            for (size_t i = 0; i < sizeof supported / sizeof supported[0]; i++) if (!_stricmp(two, supported[i])) strcpy(pick, supported[i]);
-        }
-    }
+    language_pick(name, pick);
     uint64_t v = 0;
     memcpy(&v, pick, strlen(pick));
-    printf("nn::oe::GetDesiredLanguage: Windows display language \"%s\" -> \"%s\"\n", name, pick);
+    printf("nn::oe::GetDesiredLanguage: %s \"%s\" -> \"%s\"\n", src, name, pick);
     cached = v;
     return v;
 }

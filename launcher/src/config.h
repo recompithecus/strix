@@ -8,7 +8,11 @@ struct Paths {
 	std::string repo;          // the checkout: the launcher lives in <repo>/build
 	std::string build, ui, config, mods, run;
 	std::string self;          // this program
-	static Paths find(const char* argv0);
+	// --data <folder>, else WT_DATA, else RecompLauncher's RECOMPLAUNCHER_DATA: the player's settings (config), saves
+	// (userdata), logs and shader caches go there, and the built game stays in build/ and targets/. Without one, as ever:
+	// config/, build/userdata, build/run, build/cache
+	std::string data, userdata, logs, cache;
+	static Paths find(int argc, char** argv);
 };
 
 // One key of an ini file; set() keeps every other line, comments included, as the runtime's own writer does.
@@ -17,7 +21,9 @@ bool ini_set(const std::string& file, const std::string& section, const std::str
 
 // build/setup_state.json, as the build (wtbuild setup) leaves it
 struct SetupState {
-	std::string dump;                  // the dump folder an earlier run used
+	std::string dump;                  // the dump folder or NSP/XCI package an earlier run used
+	std::string update;                // optional update NSP/XCI package an earlier run used
+	std::string keys;                  // prod.keys path an earlier run used
 	std::string mods_dir;              // a mods folder given with --mods (else <repo>/mods)
 	std::vector<std::string> done;     // finished steps
 	bool has(const std::string& step) const;
@@ -27,11 +33,14 @@ struct SetupState {
 struct ModEntry {
 	std::string key, label, note;
 	bool on = true;
-	bool code = true;                   // patches code (a change rebuilds); false: data files only, read at start
+	bool code = true;                   // patches code (a change rebuilds); false: data or built-in mod, read at start
 	bool data = false;                  // also holds data files (romfs)
+	bool builtin = false;               // built-in runtime mod (config/mods.ini, off by default, no rebuild)
 };
 // wtbuild mods-tree: the mods the build would use. error: what went wrong, or empty.
 std::vector<ModEntry> list_mods(const Paths& paths, const std::string& mods_dir, std::string& error);
+// wtbuild find-keys: locates the player's own prod.keys if present (beside hint_path, repo, or standard Switch folders).
+std::string find_prod_keys(const Paths& paths, const std::string& hint_path = "");
 
 bool file_exists(const std::string& path);
 // The build tool and the arguments before a command's own: wtbuild (tools/wtbuild; the release ships it in build/).

@@ -7,7 +7,7 @@ name: wtbuild
 on:
   pull_request:
     paths: ['tools/wtbuild/**', 'lifter/**', 'runtime/gen_static/**', 'runtime/freestanding/**',
-            'runtime/*.h', 'runtime/mx_translate.c', 'runtime/tex_decode.c', 'runtime/tex_pack.c', 'tests/bc7_encode_test.c', 'tests/rebind_test.c', 'tests/presence_test.c', 'runtime/presence.c', 'tests/rs_pyramid_test.c', 'tests/tex_pack_test.c', 'tests/plat_hash_test.c', 'tests/mx_loop_guard_test.c', 'tests/mx_quad_test.c', 'tests/scene_step_test.c', 'tests/quad_walk_test.c', 'tools/lifter-check/**', '.gitattributes', '.github/workflows/wtbuild.yml']
+            'runtime/*.h', 'runtime/mx_translate.c', 'runtime/plat_posix.c', 'tests/plat_ww_test.c', 'runtime/tex_decode.c', 'runtime/tex_pack.c', 'tests/bc7_encode_test.c', 'tests/language_test.c', 'tests/rebind_test.c', 'tests/debug_cmd_test.c', 'tests/training_mod_test.c', 'tests/presence_test.c', 'runtime/presence.c', 'tests/achievements_test.c', 'runtime/achievements.c', 'docs/achievements.json', 'runtime/third_party/rl_achievements/**', 'tests/rs_pyramid_test.c', 'tests/tex_pack_test.c', 'tests/plat_hash_test.c', 'tests/mx_loop_guard_test.c', 'tests/mx_quad_test.c', 'tests/mx_prev_test.c', 'tests/mv_match_test.c', 'tests/scene_step_test.c', 'tests/quad_walk_test.c', 'tools/lifter-check/**', '.gitattributes', '.github/workflows/wtbuild.yml']
   workflow_dispatch:
 
 jobs:
@@ -18,6 +18,7 @@ jobs:
 
       - name: Tools
         run: |
+          echo 'nameserver 1.1.1.1' | sudo tee /etc/resolv.conf      # 2026-11-11: the runners' own resolver timed out on the Ubuntu mirrors' names (20 s a try); take this line out when it answers again
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld libssl-dev
 
@@ -34,6 +35,16 @@ jobs:
           clang -O2 -Wall -I runtime tests/plat_hash_test.c -lcrypto -o "$RUNNER_TEMP/plat_hash_test"
           "$RUNNER_TEMP/plat_hash_test"
 
+      - name: The fmaf of a CPU without FMA3 (runtime/soft_fmaf.h) against the instruction
+        run: |
+          clang -O1 -DSOFT_FMAF_TEST -x c runtime/soft_fmaf.h -o "$RUNNER_TEMP/soft_fmaf_test"
+          "$RUNNER_TEMP/soft_fmaf_test"
+
+      - name: The start language against the game's tables (runtime/language_pick.h, issue 160)
+        run: |
+          clang -O1 -w -I runtime -I runtime/posix tests/language_test.c -o "$RUNNER_TEMP/language_test"
+          "$RUNNER_TEMP/language_test"
+
       - name: The BC7 pack's reader and the fallback encoder (runtime/tex_pack.c, tex_decode.c, issue 54)
         run: |
           clang -O2 -Wall -I runtime tests/tex_pack_test.c runtime/tex_pack.c -o "$RUNNER_TEMP/tex_pack_test"
@@ -46,6 +57,21 @@ jobs:
           clang -O2 -Wall -I runtime tests/mx_loop_guard_test.c runtime/mx_translate.c -o "$RUNNER_TEMP/mx_loop_guard_test"
           "$RUNNER_TEMP/mx_loop_guard_test"
 
+      - name: The write watch by page faults (runtime/plat_posix.c)
+        run: |
+          clang -O2 -Wall -I runtime -I runtime/posix tests/plat_ww_test.c runtime/plat_posix.c -lm -ldl -pthread -o "$RUNNER_TEMP/plat_ww_test"
+          "$RUNNER_TEMP/plat_ww_test"
+
+      - name: A vertex stage's previous position (runtime/mx_translate.c, motion vectors)
+        run: |
+          clang -O2 -Wall -I runtime tests/mx_prev_test.c runtime/mx_translate.c -o "$RUNNER_TEMP/mx_prev_test"
+          "$RUNNER_TEMP/mx_prev_test"
+
+      - name: Last frame's object constants are paired by nearness (runtime/mv_match.h, motion vectors)
+        run: |
+          clang -O2 -Wall -I runtime tests/mv_match_test.c -o "$RUNNER_TEMP/mv_match_test"
+          "$RUNNER_TEMP/mv_match_test"
+
       - name: Fragment stages work on quads, not lane numbers (runtime/mx_translate.c, issue 66)
         run: |
           clang -O2 -Wall -I runtime tests/mx_quad_test.c runtime/mx_translate.c -o "$RUNNER_TEMP/mx_quad_test"
@@ -57,6 +83,10 @@ jobs:
           "$RUNNER_TEMP/scene_step_test"
           clang -O2 -Wall -I runtime tests/rebind_test.c -o "$RUNNER_TEMP/rebind_test"
           "$RUNNER_TEMP/rebind_test"
+          clang -O2 -Wall -I runtime tests/debug_cmd_test.c -o "$RUNNER_TEMP/debug_cmd_test"
+          "$RUNNER_TEMP/debug_cmd_test"
+          clang -O2 -Wall -I runtime tests/training_mod_test.c -o "$RUNNER_TEMP/training_mod_test"
+          "$RUNNER_TEMP/training_mod_test"
           clang -O2 -Wall -I runtime tests/quad_walk_test.c -o "$RUNNER_TEMP/quad_walk_test"
           "$RUNNER_TEMP/quad_walk_test"
           clang -O2 -Wall -I runtime tests/rs_pyramid_test.c -o "$RUNNER_TEMP/rs_pyramid_test"
@@ -69,6 +99,21 @@ jobs:
           clang -O2 -Wall -I runtime -I runtime/posix '-D__declspec(x)=' tests/presence_test.c -lpthread -o "$RUNNER_TEMP/presence_test"
           "$RUNNER_TEMP/presence_test"
 
+      - name: Recomp Achievements (runtime/achievements.c)
+        run: |
+          clang -O2 -Wall -I runtime -I runtime/third_party/rl_achievements/include \
+            -I runtime/third_party/rl_achievements/third_party/cjson \
+            -I runtime/third_party/rl_achievements/third_party/rcheevos/include \
+            -I runtime/third_party/rl_achievements/third_party/rcheevos/src \
+            -DRC_DISABLE_LUA '-D__declspec(x)=' -DWT_VERSION='"v0.15.0"' \
+            tests/achievements_test.c \
+            runtime/third_party/rl_achievements/src/rl_achievements.c \
+            runtime/third_party/rl_achievements/third_party/cjson/cJSON.c \
+            runtime/third_party/rl_achievements/third_party/rcheevos/src/runtime/*.c \
+            runtime/third_party/rl_achievements/third_party/rcheevos/src/util/*.c \
+            -lm -o "$RUNNER_TEMP/achievements_test"
+          "$RUNNER_TEMP/achievements_test"
+
   lifter-check:
     # the shipped lifter against Unicorn: random words of the forms added to the lifter, run in Unicorn and as their lifted C
     # (no dump needed)
@@ -78,6 +123,7 @@ jobs:
 
       - name: Tools
         run: |
+          echo 'nameserver 1.1.1.1' | sudo tee /etc/resolv.conf      # 2026-11-11: the runners' own resolver timed out on the Ubuntu mirrors' names (20 s a try); take this line out when it answers again
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang libclang-dev cmake ninja-build
 

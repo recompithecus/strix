@@ -39,6 +39,7 @@ typedef struct { uint32_t magic; int count, pos; HostEntry *entries; } HostDir;
 #define FS_DIR_ROOTS 18                                   /* = nnfs.c's: RomFS mods (ROM_MOD_MAX 16) + working + committed folder */
 int fs_dir_roots(const char *guest, char roots[][MAX_PATH], uint32_t *result);   /* nnfs.c: mount table, save data journal, RomFS mods */
 int fs_dir_hidden(const char *guest_dir, const char *name);
+int fs_rom_hidden(const char *guest_dir, const char *name);       /* nnfs.c, #181 / #46: a mod's single files of the archives */
 uint32_t fs_delete_directory(const char *guest);
 static int dir_host_path(const char *guest, char *out) {  /* superseded by fs_dir_roots (kept for the self-test's scratch folder) */
     const char *env = getenv("WT_ROMFS");
@@ -55,7 +56,8 @@ static int dir_host_path(const char *guest, char *out) {  /* superseded by fs_di
     return 1;
 }
 
-static void fs_OpenDirectory(Ctx *c) {                    /* (DirectoryHandle *out, const char *path, int mode) -> Result */
+static int entry_cmp(const void *a, const void *b) { return _stricmp(((const HostEntry *)a)->name, ((const HostEntry *)b)->name); }
+static void fs_OpenDirectory(Ctx *c) {                  /* (DirectoryHandle *out, const char *path, int mode) -> Result */
     uint64_t out = A0;
     int mode = (int)A2;
     char roots[FS_DIR_ROOTS][MAX_PATH], pattern[MAX_PATH + 4];
@@ -86,6 +88,7 @@ static void fs_OpenDirectory(Ctx *c) {                    /* (DirectoryHandle *o
                 WideCharToMultiByte(CP_ACP, 0, fd.cFileName, -1, ansi, sizeof ansi, NULL, NULL);
                 if (fs_dir_hidden((const char *)(uintptr_t)A1, ansi)) continue;
             }
+            if (fs_rom_hidden((const char *)(uintptr_t)A1, name)) continue;
             for (int k = 0; k < d->count && !dup; k++) dup = _stricmp(d->entries[k].name, name) == 0;
             if (dup) continue;
             if (is_dir ? !(mode & 1) : !(mode & 2)) {
@@ -106,6 +109,10 @@ static void fs_OpenDirectory(Ctx *c) {                    /* (DirectoryHandle *o
         for (int k = 0; k < d->count; k++) if (d->entries[k].is_file ? (mode & 2) : (mode & 1)) d->entries[n++] = d->entries[k];
         d->count = n;
     }
+    /* #297: by name over all the folders, as one file system lists them. The game enters rom:/'s archives in the order
+     * listed and the one entered last wins a name both hold: mods ship theirs as z_<name>.pkz for that, and listed
+     * first (its mod folder comes first above) such an archive lost every file to the game's own. */
+    if (d->count > 1) qsort(d->entries, (size_t)d->count, sizeof *d->entries, entry_cmp);
 
     trace_printf("     fs OpenDirectory \"%s\" mode %d -> %d entries\n", (const char *)(uintptr_t)A1, mode, d->count);
     wr64(out, P(d));

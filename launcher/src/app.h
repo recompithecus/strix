@@ -33,7 +33,7 @@ struct SlowSystem : SystemInterface_SDL
 struct CheckRow { Rml::String text, right, state; };
 struct StepRow { Rml::String num, name, note, right, state; };
 struct ModRow { Rml::String name, note, kind; bool on = true; };
-struct SettingRow { Rml::String name, note, value; int index = 0; Rml::String bump = "none"; };   // index: the row in setting_defs(); bump: the value's nudge animation after a change
+struct SettingRow { Rml::String name, note, value; int index = 0; Rml::String bump = "none"; bool off = false; };   // index: the row in setting_defs(); bump: the value's nudge animation after a change
 struct MenuRow { Rml::String label, tag; std::string action; bool dim = false; };   // a bar of the title's staircase
 
 class App {
@@ -51,6 +51,10 @@ private:
 	Rml::Context* ctx = nullptr;
 	Rml::DataModelHandle model;
 	std::vector<SDL_Gamepad*> pads;
+	Rml::Input::KeyIdentifier last_nav_key = Rml::Input::KI_UNKNOWN;
+	Uint64 last_nav_ms = 0;
+	SDL_JoystickID last_nav_pad = 0;
+	bool last_nav_from_pad = false;
 	int prompts = 4;                // footer hints: 1 Switch, 2 PlayStation, 3 Xbox, 4 keyboard
 	bool prompts_fixed = false;     // [general] button_prompts names one; else they follow what was used last
 	void prompts_read();
@@ -66,7 +70,8 @@ private:
 	std::vector<MenuRow> menu;
 	Rml::String update_tag;            // a newer release to install, or empty
 	bool stale = false;                // built by another release than this launcher
-	Rml::String dump;
+	int dump_mode = 1;                 // setup: 0 extracted folder, 1 NSP / XCI packages
+	Rml::String dump, update_pkg, prod_keys;
 	bool checking = false, verified = false;
 	bool move_dump = false;   // setup moves the dump's game data into the build folder instead of copying it
 	bool dump_modified = false;    // the last check found files that differ from the supported version
@@ -86,12 +91,14 @@ private:
 	std::vector<SettingRow> settings;  // the rows of the tab shown
 	int tab = 0;
 	float row_step = 26;              // dp each settings row steps right of the one above (refresh_settings)
+	int row_count = 0;                // rows of the tab shown (the rows under them come in after these)
 	float row_pitch = 56;             // dp from one settings row's top to the next one's
 	bool leaving = false;                  // a screen is on its way out (its leaving animations play); next_screen then opens
 	Rml::String next_screen; double leave_at = 0;
-	int bump_count[64] = {};               // per setting row: how many changes, signed by the last one                       // settings: 0 Display, 1 Graphics, 2 Controls
-	Rml::String tex_note, tex_action;  // settings: the converted textures (#54)
+	int bump_count[64] = {};               // per setting row: how many changes, signed by the last one                       
+	Rml::String tex_note, tex_action, tex_switch;  // settings: the converted textures (#54); tex_switch: "Turn off"/"Turn on" (#136)
 	bool tex_remove = false;
+	Rml::String shortcut_note = "Starts the game without the launcher";   // settings: the desktop shortcut (#143), then where it is
 
 	// work for the main loop
 	BuildRunner runner;
@@ -105,8 +112,12 @@ private:
 	bool typed = false;                // the dump folder's box was typed or clicked in since the screen opened
 	int returned_code = -1;            // --returned <code>: the game just ended
 	std::mutex picked_mutex;
-	std::string picked_folder;         // from the folder dialog (another thread)
+	std::string picked_folder;         // from the file/folder dialog (another thread)
+	int picked_target = 0;             // 0 = dump, 1 = update_pkg, 2 = prod_keys
 	bool picked = false;
+	SDL_AudioStream* sound_stream = nullptr;   // navigation sounds (issue 141): open from the first one until Play
+	bool sound_failed = false;
+	Rml::Element* last_focus = nullptr;        // the control the focus was in at the last frame
 	int update_seen = 0;               // the update's state and line as the title last showed them
 	Rml::String update_message;
 
@@ -116,6 +127,7 @@ private:
 	void handle(SDL_Event& ev);
 	bool key(Rml::Input::KeyIdentifier k);
 	void hover_focus();
+	bool hint_click(float x);
 	void back();
 	void tick();
 	void tick_clock();
@@ -128,15 +140,22 @@ private:
 	void refresh_title();
 	void refresh_build();
 	void refresh_mods();
-	void refresh_settings();
+	void refresh_settings(int bumped = -1);
 	void set_tab(int t);
+	void set_dump_mode(int mode);
 	void step_setting(int index, int dir);
 	void convert_textures();
 	void remove_textures();
+	void switch_textures();
 	void toggle_mod(int index);
 	void check_dump();
 	void start_build();
-	void browse();
+	void browse(int target = 0);
 	void play();
 	void release_window();
+	void sound(int which);
+	void close_sound();
 };
+
+// witch-time --prepare <wtbuild setup's arguments>: the build without a window, for RecompLauncher's setup step (app.cpp)
+int prepare_main(int argc, char** argv);

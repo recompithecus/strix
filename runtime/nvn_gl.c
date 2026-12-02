@@ -285,7 +285,7 @@ static volatile LONG64 g_jw[JW_N][7];
 static void (*volatile g_rt_cur)(void *);              /* the job the render thread runs now (NULL: idle) */
 static _Thread_local LONG64 t_jw[7];                    /* the last gl_run of this thread, as one row of g_jw */
 static int g_fastsync;                                  /* WT_FASTSYNC and its counters (at sync_wait) */
-static volatile LONG64 g_fs[11];
+static volatile LONG64 g_fs[12];
 static void jw_add(int k, const LONG64 *v) { for (int i = 0; i < 7; i++) InterlockedExchangeAdd64(&g_jw[k][i], v[i]); }
 static int jw_kind(void (*fn)(void *)) {
     for (int k = 5; k < JW_N; k++) {
@@ -531,6 +531,7 @@ static void *hnew(uint64_t g, uint32_t kind, size_t size) {
  * nvn_front.h (seam step S1) */
 
 static SRWLOCK g_pool_lock = SRWLOCK_INIT;
+static volatile LONG64 g_pool_gen;                     /* #257: counts every change of a texture or sampler pool (nvn_front_pool_gen) */
 static Tex *volatile g_all_tex;            /* every texture, newest first (never unlinked: host records of textures are not freed) */
 static volatile LONG g_tex_dead_gen;       /* textures finalized so far (nvn_gl_memory_written's index) */
 void nvn_label_set(uint64_t obj, const char *text);
@@ -542,7 +543,7 @@ static int g_origin_mode = 1, g_depth_mode = 1;        /* what the game asks for
  * Rules, storage sizes and de-swizzling come from tex_decode.c (tex_layout / tex_deswizzle_level), which was
  * checked against the game's packaged textures; in particular 3D textures use block height 1 and a block depth. */
 static void tex_lay(const TexBuilder *b, TexLayout *L) {
-    tex_layout(L, b->target, b->format, b->width, b->height, b->depth, b->levels, b->flags & ~0x50, 0, b->has_layout && b->layout[0] <= 4 ? b->layout[0] : -1, b->has_layout ? b->layout[1] : 0);
+    tex_layout(L, b->target, b->format, b->width, b->height, b->depth, b->levels, b->flags & ~0x50, 0, b->has_layout && b->layout[0] <= 5 ? b->layout[0] : -1, b->has_layout ? b->layout[1] : 0);
 }
 static int tex_layers(const TexBuilder *b) {
     switch (b->target) {
@@ -791,36 +792,63 @@ uint64_t nvn_front_mem_now(void) { ww_init(); return g_ww_stamp; }
  *    texture had a newer stamp than the texture had seen in 96 % of the checks.) */
 #define TCL_N 4096
 #define TCL_GAP (256u << 10)
-static struct { uint64_t lo, hi; } g_tcl_seen[TCL_N], g_tcl[TCL_N];      /* the ranges this batch checked; the clusters of the last batch's */
+/* Issue 257: the clusters are made of the ranges checked in this frame and the one before, not by the last batch alone: a
+ * frame of B3 is two or three batches that draw with different textures, so a batch found almost none of its textures in
+ * the clusters of the batch before and each asked for itself (a ride: 480 questions a frame, 0.5 ms of the render thread,
+ * against 7 cluster questions). WT_VK_TEXCLUSTER=2: the last batch alone, as before. */
+static struct { uint64_t lo, hi; uint32_t frame, serial; } g_tcl_seen[TCL_N];      /* the ranges checked lately, one entry per check until the next batch sorts them */
+static struct { uint64_t lo, hi; } g_tcl[TCL_N];                        /* their clusters */
 static struct { uint32_t serial, gen; int bad; } g_tcl_q[TCL_N];        /* a cluster's last question; bad: Windows refused it */
-static int g_tcl_nseen, g_tcl_n, g_tcl_on = -1;
+static int g_tcl_nseen, g_tcl_sorted, g_tcl_n, g_tcl_on = -1;
 static uint32_t g_tcl_serial;
 int nvn_vk_cutc_live(void);                        /* nvn_vk_draw.c: TEST ONLY WT_VK_CUTC_ALT */
 static int tcl_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
-static void tcl_build(void) {                      /* a new batch: the clusters of the ranges the last one checked */
-    qsort(g_tcl_seen, (size_t)g_tcl_nseen, sizeof g_tcl_seen[0], tcl_cmp);
+static void tcl_build(void) {                      /* a new batch: the clusters of the ranges checked in this frame and the last */
+    uint32_t now = (uint32_t)g_st.frames;
+    int n = 0;
+    if (g_tcl_nseen > g_tcl_sorted) qsort(g_tcl_seen, (size_t)g_tcl_nseen, sizeof g_tcl_seen[0], tcl_cmp);
+    for (int i = 0; i < g_tcl_nseen; i++) {        /* one entry a range, with its newest check; a range not checked since the frame before last goes */
+        if (g_tcl_on == 2 ? g_tcl_seen[i].serial != g_tcl_serial : now - g_tcl_seen[i].frame > 1) continue;
+        if (n && g_tcl_seen[n - 1].lo == g_tcl_seen[i].lo && g_tcl_seen[n - 1].hi == g_tcl_seen[i].hi) { if (g_tcl_seen[i].frame - g_tcl_seen[n - 1].frame < 0x80000000u) g_tcl_seen[n - 1] = g_tcl_seen[i]; continue; }
+        g_tcl_seen[n++] = g_tcl_seen[i];
+    }
+    g_tcl_nseen = g_tcl_sorted = n;
     g_tcl_n = 0;
     for (int i = 0; i < g_tcl_nseen; i++) {
         if (g_tcl_n && g_tcl_seen[i].lo <= g_tcl[g_tcl_n - 1].hi + TCL_GAP) { if (g_tcl_seen[i].hi > g_tcl[g_tcl_n - 1].hi) g_tcl[g_tcl_n - 1].hi = g_tcl_seen[i].hi; }
-        else g_tcl[g_tcl_n++] = g_tcl_seen[i];
+        else { g_tcl[g_tcl_n].lo = g_tcl_seen[i].lo; g_tcl[g_tcl_n++].hi = g_tcl_seen[i].hi; }
     }
     memset(g_tcl_q, 0, sizeof g_tcl_q[0] * (size_t)g_tcl_n);      /* serial 0: never asked (g_serial starts at 1) */
-    g_tcl_nseen = 0;
 }
 static int tcl_find(uint64_t lo, uint64_t hi) {   /* the cluster holding [lo, hi), -1 = none */
     int a = 0, b = g_tcl_n - 1, r = -1;
     while (a <= b) { int m = (a + b) / 2; if (g_tcl[m].lo <= lo) { r = m; a = m + 1; } else b = m - 1; }
     return r >= 0 && hi <= g_tcl[r].hi ? r : -1;
 }
+int nvn_front_tex_cluster_hit(uint64_t addr, uint64_t size) {   /* 1 if [addr, addr + size) may overlap any active texture cluster (or clusters not built) */
+    if (!g_tcl_n || !size) return 1;
+    uint64_t hi = addr + size;
+    if (hi <= g_tcl[0].lo || addr >= g_tcl[g_tcl_n - 1].hi) return 0;
+    int lo = 0, r = g_tcl_n;
+    while (lo < r) { int m = (lo + r) / 2; if (g_tcl[m].lo <= addr) lo = m + 1; else r = m; }
+    if (lo > 0 && g_tcl[lo - 1].hi > addr) return 1;
+    if (lo < g_tcl_n && g_tcl[lo].lo < hi) return 1;
+    return 0;
+}
 static uint64_t ww_tex_newest(const uint8_t *p, size_t n, uint64_t seen, uint64_t *at, uint32_t gen) {
     ww_init();
-    if (g_tcl_on < 0) g_tcl_on = !(getenv("WT_VK_TEXCLUSTER") && !atoi(getenv("WT_VK_TEXCLUSTER")));
+    if (g_tcl_on < 0) g_tcl_on = getenv("WT_VK_TEXCLUSTER") ? atoi(getenv("WT_VK_TEXCLUSTER")) : 1;
     if (!g_tcl_on || !nvn_vk_cutc_live()) { *at = 0; return ww_newest(p, n); }
     if (g_ww_off || !n) return 0;
     uint64_t lo = (uint64_t)(uintptr_t)p, hi = lo + n;
     int c, asked = 0;
     if (g_tcl_serial != g_serial) { tcl_build(); g_tcl_serial = g_serial; }
-    if (g_tcl_nseen < TCL_N) { g_tcl_seen[g_tcl_nseen].lo = lo; g_tcl_seen[g_tcl_nseen++].hi = hi; }
+    {   int a = 0, b = g_tcl_sorted, hit = 0;
+        while (a < b) { int m = (a + b) / 2; if (g_tcl_seen[m].lo < lo) a = m + 1; else b = m; }
+        for (int m = a; m < g_tcl_sorted && g_tcl_seen[m].lo == lo; m++)
+            if (g_tcl_seen[m].hi == hi) { g_tcl_seen[m].frame = (uint32_t)g_st.frames; g_tcl_seen[m].serial = g_serial; hit = 1; break; }
+        if (!hit && g_tcl_nseen < TCL_N) { g_tcl_seen[g_tcl_nseen].lo = lo; g_tcl_seen[g_tcl_nseen].hi = hi; g_tcl_seen[g_tcl_nseen].frame = (uint32_t)g_st.frames; g_tcl_seen[g_tcl_nseen++].serial = g_serial; }
+    }
     if ((c = tcl_find(lo, hi)) >= 0 && !g_tcl_q[c].bad) {
         if (g_tcl_q[c].serial != g_serial || g_tcl_q[c].gen != gen) {
             g_tcl_q[c].serial = g_serial; g_tcl_q[c].gen = gen;
@@ -2221,21 +2249,59 @@ static const char *const k_op_name[OP_COUNT] = {
     "DispatchComputeIndirect", "SetRenderEnable", "ResetCounter", "ReportCounter", "ReportValue", "FenceSync", "WaitSync", "SignalEvent", "WaitEvent",
     "BindCoverageModulationTable", "DebugGroup", "DrawTexture"};
 
-typedef struct { uint8_t *data; size_t len; uint32_t gen, model_cmd, model_ctrl, dispatches; int finalized; LONG64 created, used; } List;
+typedef struct { uint8_t *data; size_t len, cap; uint32_t gen, model_cmd, model_ctrl, dispatches; int finalized; LONG64 created, used; } List;
 static List *g_lists;
 static int g_list_count, g_list_cap, *g_list_free, g_list_free_n;
 static SRWLOCK g_list_lock = SRWLOCK_INIT;
 
+/* The big scene lists are recorded again each frame. Growing one from zero kept copying the
+ * commands already recorded and returning pages to Windows. Reuse only storage that list_collect
+ * would otherwise free. The handle, length, lifetime and guest memory accounting are unchanged. */
+#define LIST_POOL_MIN (64u << 10)
+#define LIST_POOL_MAX (4u << 20)
+static struct { uint8_t *p; size_t cap; } g_list_pool[8];   /* at most 32 MiB, protected by g_list_lock */
+static int g_list_pool_n;
+static unsigned g_list_pool_replace;
+static void rec_grow(CmdBuf *cb, size_t need) {
+    size_t cap = (cb->cap + need) * 2 + 4096;
+    if (!cb->len && cb->last_len >= LIST_POOL_MIN && cb->last_len <= LIST_POOL_MAX && !cb->data) {
+        size_t target = cb->last_len > need ? cb->last_len : need;
+        AcquireSRWLockExclusive(&g_list_lock);
+        int best = -1;
+        for (int i = 0; i < g_list_pool_n; i++) if (g_list_pool[i].cap >= target && g_list_pool[i].cap - target <= target &&
+            (best < 0 || g_list_pool[i].cap < g_list_pool[best].cap)) best = i;
+        if (best >= 0) {
+            cb->data = g_list_pool[best].p; cb->cap = g_list_pool[best].cap;
+            g_list_pool[best] = g_list_pool[--g_list_pool_n];
+        }
+        ReleaseSRWLockExclusive(&g_list_lock);
+        if (best >= 0) return;
+        if (cap < target) {
+            cap = LIST_POOL_MIN;
+            while (cap < target) cap *= 2;
+        }
+    }
+    cb->data = realloc(cb->data, cap); cb->cap = cap;
+}
 static CmdBuf *cb_new(uint64_t g) { return hnew(g, K_CMD, sizeof(CmdBuf)); }
 static CmdBuf *cb_get(uint64_t g) {
     CmdBuf *cb = hobj(g, K_CMD);
     return cb ? cb : cb_new(g);
 }
-/* Appends a command with x1..x7 as its arguments and room for `blob` more bytes; returns it (valid until the next append). */
+/* Bindings dominate the large lists. Store only the arguments their encoder and both replay
+ * paths use; other commands retain x1..x7. rec_state needs three words of scratch. */
 static Cmd *rec(Ctx *c, uint32_t op, size_t blob) {
+    static const uint8_t nargs[OP_COUNT] = {
+        [OP_PROGRAM]=2, [OP_UBO]=3, [OP_SSBO]=3, [OP_TEXTURES]=3, [OP_IMAGES]=3, [OP_VBUF]=2, [OP_VATTR]=1, [OP_VSTREAM]=1, [OP_CALL]=1,
+        [OP_BLEND]=3, [OP_COLOR]=3, [OP_CHANMASK]=3, [OP_MULTISAMPLE]=3, [OP_POLYGON]=3, [OP_DEPTHSTENCIL]=3
+    };
+    static const uint8_t scan_op[OP_COUNT] = {         /* the cases of scan_list, including nested command lists */
+        [OP_PROGRAM]=1, [OP_TARGETS]=1, [OP_VATTR]=1, [OP_VBUF]=1, [OP_VSTREAM]=1, [OP_COLOR]=1, [OP_DRAW_ARRAYS]=1, [OP_DRAW_ELEMENTS]=1, [OP_CALL]=1
+    };
     CmdBuf *cb = cb_get(A0);
-    size_t need = sizeof(Cmd) + ((blob + 7) & ~(size_t)7);
-    if (cb->len + need > cb->cap) { cb->cap = (cb->cap + need) * 2 + 4096; cb->data = realloc(cb->data, cb->cap); }
+    unsigned na = nargs[op] ? nargs[op] : 7;
+    size_t need = sizeof(Cmd) + na * sizeof(uint64_t) + ((blob + 7) & ~(size_t)7);
+    if (cb->len + need > cb->cap) rec_grow(cb, need);
     {   /* Command memory as the game sees it. The real encoding is the driver's own; the model is 8 bytes per command plus its
          * array payload (control memory: 32 bytes per recording, charged by EndRecording). When the memory the game added is
          * used up, its callback is asked for more, as NVN does (NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY = 0). */
@@ -2249,18 +2315,29 @@ static Cmd *rec(Ctx *c, uint32_t op, size_t blob) {
             call_guest(c, cb->callback);
             cb->in_callback = 0;
             memcpy(c->x, sx, sizeof sx); memcpy(c->v, sv, sizeof sv);
-            if (cb->len + need > cb->cap) { cb->cap = (cb->cap + need) * 2 + 4096; cb->data = realloc(cb->data, cb->cap); }
+            if (cb->len + need > cb->cap) rec_grow(cb, need);
         }
         cb->cmd_used += use; cb->rec_cmd += use;
     }
     Cmd *m = (Cmd *)(cb->data + cb->len);
+    if (!cb->len) cb->prev_scan = 0;
+    else if (scan_op[op]) {
+        size_t delta = (cb->len - cb->prev_scan) / 8;
+        ((Cmd *)(cb->data + cb->prev_scan))->next_scan = delta <= UINT16_MAX ? (uint16_t)delta : 0;
+        cb->prev_scan = cb->len;
+    }
     cb->len += need;
-    m->op = op; m->size = (uint32_t)need;
-    for (int i = 0; i < 7; i++) m->a[i] = c->x[i + 1];
+    m->op = (uint8_t)op; m->nargs = (uint8_t)na; m->next_scan = 0; m->size = (uint32_t)need;
+    switch (na) {
+    case 3: m->a[2] = c->x[3]; /* fall through */
+    case 2: m->a[1] = c->x[2]; /* fall through */
+    case 1: m->a[0] = c->x[1]; break;
+    default: memcpy(m->a, c->x + 1, 7 * sizeof(uint64_t)); break;
+    }
     return m;
 }
 
-static uint64_t list_register(uint8_t *data, size_t len, uint32_t model_cmd, uint32_t model_ctrl, uint32_t dispatches) {
+static uint64_t list_register(uint8_t *data, size_t len, size_t cap, uint32_t model_cmd, uint32_t model_ctrl, uint32_t dispatches) {
     AcquireSRWLockExclusive(&g_list_lock);
     int i;
     if (g_list_free_n) i = g_list_free[--g_list_free_n];
@@ -2273,7 +2350,7 @@ static uint64_t list_register(uint8_t *data, size_t len, uint32_t model_cmd, uin
         }
         i = g_list_count++;
     }
-    g_lists[i].data = data; g_lists[i].len = len; g_lists[i].created = g_st.frames; g_lists[i].used = -1;
+    g_lists[i].data = data; g_lists[i].len = len; g_lists[i].cap = cap; g_lists[i].created = g_st.frames; g_lists[i].used = -1;
     g_lists[i].model_cmd = model_cmd; g_lists[i].model_ctrl = model_ctrl; g_lists[i].dispatches = dispatches; g_lists[i].finalized = 0;
     uint64_t h = ((uint64_t)(g_lists[i].gen & 0x7fffffff) << 32) | (uint32_t)(i + 1);
     ReleaseSRWLockExclusive(&g_list_lock);
@@ -2290,12 +2367,22 @@ static uint8_t *list_lookup(uint64_t h, size_t *len) {
 }
 /* Render thread, once per frame: drop lists not submitted for a while (NVN has no call that frees a command handle). */
 static void list_collect(void) {
+    int fps = gfx_options()->frame_rate;
+    LONG64 ttl = fps > 60 ? (LONG64)fps * 2 : 120;      /* keep ~2 s of unfinalized command handles above 60 fps, as 120 frames does at 60 fps */
     AcquireSRWLockExclusive(&g_list_lock);
     for (int i = 0; i < g_list_count; i++) {
         List *l = &g_lists[i];
         if (!l->data) continue;
         LONG64 last = l->used >= 0 ? l->used : l->created;
-        if (l->finalized || g_st.frames - last > 120) { free(l->data); l->data = NULL; l->gen++; g_list_free[g_list_free_n++] = i; }      /* finalized by the game, or (a handle the game never finalized) unused for two seconds */
+        if (l->finalized || g_st.frames - last > ttl) {
+            if (l->cap >= LIST_POOL_MIN && l->cap <= LIST_POOL_MAX) {
+                int i;
+                if (g_list_pool_n < 8) i = g_list_pool_n++;
+                else { i = g_list_pool_replace++ % 8; free(g_list_pool[i].p); }  /* retire the old scene's sizes too */
+                g_list_pool[i].p = l->data; g_list_pool[i].cap = l->cap;
+            } else free(l->data);
+            l->data = NULL; l->gen++; g_list_free[g_list_free_n++] = i;
+        }
     }
     ReleaseSRWLockExclusive(&g_list_lock);
 }
@@ -3774,11 +3861,11 @@ static void pf_frame_mark(LONG64 frame) {
                    (double)(d[1] + d[2] + d[3]) * ms, (double)d[1] * ms, (double)d[2] * ms, (double)d[3] * ms, (double)d[4] / 300.0, (double)d[5] / 300.0, (double)d[6] / 300.0);
             if (!strcmp(name, "other")) printf(" (job %p)", (void *)(uintptr_t)fn);
         }
-        static LONG64 lf[11];
-        LONG64 f[11];
-        for (int i = 0; i < 11; i++) { f[i] = g_fs[i] - lf[i]; lf[i] += f[i]; }
-        printf(" || answered on the game's thread (WT_FASTSYNC=%d): SyncWait window %.2f, SyncWait finished %.2f, QueueWaitSync never fenced %.2f, finished %.2f; SyncWait on a fence run but not finished, waited for there %.2f (%.2f ms) | jobs all the same: SyncWait on a fence not run yet %.2f, run but not finished %.2f (by then the jobs posted before it had run, or the render thread was idle), with a timeout under 1 s %.2f, other %.2f, QueueWaitSync %.2f\n",
-               g_fastsync > 0, (double)f[0] / 300.0, (double)f[1] / 300.0, (double)f[2] / 300.0, (double)f[3] / 300.0, (double)f[8] / 300.0, (double)f[9] * ms, (double)f[4] / 300.0, (double)f[5] / 300.0, (double)f[10] / 300.0, (double)f[6] / 300.0, (double)f[7] / 300.0);
+        static LONG64 lf[12];
+        LONG64 f[12];
+        for (int i = 0; i < 12; i++) { f[i] = g_fs[i] - lf[i]; lf[i] += f[i]; }
+        printf(" || answered on the game's thread (WT_FASTSYNC=%d): SyncWait window %.2f, SyncWait finished %.2f, QueueWaitSync never fenced %.2f, finished %.2f; SyncWait on a fence run but not finished, waited for there %.2f (%.2f ms), polls with timeout 0 answered there %.2f | jobs all the same: SyncWait on a fence not run yet %.2f, run but not finished %.2f (by then the jobs posted before it had run, or the render thread was idle), with a timeout under 1 s %.2f, other %.2f, QueueWaitSync %.2f\n",
+               g_fastsync > 0, (double)f[0] / 300.0, (double)f[1] / 300.0, (double)f[2] / 300.0, (double)f[3] / 300.0, (double)f[8] / 300.0, (double)f[9] * ms, (double)f[11] / 300.0, (double)f[4] / 300.0, (double)f[5] / 300.0, (double)f[10] / 300.0, (double)f[6] / 300.0, (double)f[7] / 300.0);
     }
     {
         static int on = -1;
@@ -4125,8 +4212,14 @@ void nvn_gl_start(void *hwnd) {
     g_job_event = CreateEventA(NULL, FALSE, FALSE, NULL);
     g_ready_event = CreateEventA(NULL, TRUE, FALSE, NULL);
     { const char *e = getenv("WT_STACKS_AT"); void nvn_vk_stacks_at(int seconds); if (e && atoi(e) > 0) nvn_vk_stacks_at(atoi(e)); }      /* session 13, TEST: every thread's call stack once, that many seconds from here, with either renderer (nvn_vk_wd.c) */
+    { const char *e = getenv("WT_EXIT_AT"); void nvn_vk_exit_at(int seconds); if (e && atoi(e) > 0) nvn_vk_exit_at(atoi(e)); }      /* [witchtime] TEST (nvn_vk_wd.c) */
     CreateThread(NULL, 16 << 20, render_thread, NULL, 0, NULL);
+#ifdef __APPLE__
+    /* [witchtime] macOS: the render thread has the window's surface made on this thread, the program's first (nvn_vk.c) */
+    { void SDL_PumpEvents(void); while (WaitForSingleObject(g_ready_event, 2) != WAIT_OBJECT_0) SDL_PumpEvents(); }
+#else
     WaitForSingleObject(g_ready_event, INFINITE);
+#endif
 }
 
 void nvn_gl_report(FILE *out) {
@@ -4413,6 +4506,7 @@ static void spool_register(Ctx *c) {                   /* (pool, id, sampler) or
     AcquireSRWLockExclusive(&g_pool_lock);
     memcpy(&sp->e[(uint32_t)A1], P(A2), sizeof(SamplerParams));
     sp->used[(uint32_t)A1] = 1;
+    g_pool_gen++;
     ReleaseSRWLockExclusive(&g_pool_lock);
 }
 
@@ -4581,6 +4675,7 @@ static void tpool_register(Ctx *c) {                   /* (pool, id, texture, vi
     if (A3) memcpy(&e.view, P(A3), sizeof e.view);
     AcquireSRWLockExclusive(&g_pool_lock);
     tp->e[(uint32_t)A1] = e;
+    g_pool_gen++;
     ReleaseSRWLockExclusive(&g_pool_lock);
 }
 
@@ -4648,9 +4743,9 @@ static void cmd_begin(Ctx *c) { L1T("begin recording cb %llx", (unsigned long lo
 static void cmd_end(Ctx *c) {
     CmdBuf *cb = cb_get(A0);
     cb->ctrl_used += 32; cb->rec_ctrl += 32;
-    uint64_t h = list_register(cb->data, cb->len, (uint32_t)cb->rec_cmd, (uint32_t)cb->rec_ctrl, (uint32_t)cb->dispatches);
+    uint64_t h = list_register(cb->data, cb->len, cb->cap, (uint32_t)cb->rec_cmd, (uint32_t)cb->rec_ctrl, (uint32_t)cb->dispatches);
     L1T("end recording cb %llx -> list %llx (%u bytes, %u dispatches)", (unsigned long long)A0, (unsigned long long)h, (unsigned)cb->len, (unsigned)cb->dispatches);
-    cb->data = NULL; cb->len = cb->cap = 0; cb->recording = 0;
+    cb->last_len = cb->len; cb->data = NULL; cb->len = cb->cap = 0; cb->recording = 0;
     RET(h);
 }
 static void cmd_call(Ctx *c) { uint64_t src = A2; int n = (int)A1; Cmd *m = rec(c, OP_CALL, (size_t)n * 8); memcpy(BLOB(m), P(src), (size_t)n * 8); }
@@ -4978,6 +5073,8 @@ unsigned long nvn_front_present_tid(void) { return g_pf_main_tid; }      /* the 
  * render thread (in order with the other jobs; nobody waits for it). */
 void nvn_vk_present_flush_job(void *arg);              /* nvn_vk_draw.c */
 void nvn_front_post_present_flush(void) { if (g_vk) gl_post(nvn_vk_present_flush_job, NULL, 0); }
+void nvn_vk_fg_flush_job(void *arg);                   /* nvn_vk_draw.c */
+void nvn_front_post_fg_flush(void) { if (g_vk) gl_post(nvn_vk_fg_flush_job, NULL, 0); }      /* [witchtime] frame generation: the real frame, half a frame after the generated one (nvn_vk_fg.c's timer thread) */
 /* [witchtime] the PC settings menu (pcmenu.c, its own thread): its picture once more, as a job of the render thread */
 void nvn_vk_pcmenu_job(void *arg);                    /* nvn_vk_pcmenu.c */
 int nvn_front_post_pcmenu(void) { if (g_vk) gl_post(nvn_vk_pcmenu_job, NULL, 0); return g_vk; }
@@ -5172,7 +5269,7 @@ static void queue_fence_sync(Ctx *c) {                  /* (queue, sync, conditi
  * Anything else (a list submitted twice: unsafe; a sync finalized; never fenced and not the window's) is a job as before.
  * Counted in the "nvn_jobwait:" line (answered at once, waited for here, and why the others took a job). */
 static int g_fastsync = -1;
-static volatile LONG64 g_fs[11];     /* answered without a job: 0 SyncWait window, 1 SyncWait done, 2 QueueWaitSync never fenced, 3 QueueWaitSync done; jobs: 4 SyncWait on a fence not run yet, 5 run, not finished, 6 never fenced (not the window) / unsafe / finalized, 7 QueueWaitSync; 8 SyncWait waited for on the game's thread (sync_wait_here), 9 its ticks; 10 job: run, not finished, a timeout under 1 s */
+static volatile LONG64 g_fs[12];     /* answered without a job: 0 SyncWait window, 1 SyncWait done, 2 QueueWaitSync never fenced, 3 QueueWaitSync done; jobs: 4 SyncWait on a fence not run yet, 5 run, not finished, 6 never fenced (not the window) / unsafe / finalized, 7 QueueWaitSync; 8 SyncWait waited for on the game's thread (sync_wait_here), 9 its ticks; 10 job: run, not finished, a timeout under 1 s; 11 a poll (timeout 0) of such a fence answered here (sync_poll_here) */
 static int fastsync_on(void) { if (g_fastsync < 0) g_fastsync = !strcmp(g_rb->name, "vk") && !(getenv("WT_FASTSYNC") && !atoi(getenv("WT_FASTSYNC"))); return g_fastsync; }
 int nvn_vk_sync_done(const SyncObj *o);                 /* nvn_vk_draw.c */
 static int sync_fast_done(const SyncObj *o) { return !o->dead && !o->unsafe && o->posted && o->posted == o->ran && nvn_vk_sync_done(o); }      /* ran is read before s (nvn_vk_draw.c sync_ran) */
@@ -5211,6 +5308,30 @@ static int sync_wait_here(SyncObj *o, uint64_t timeout_ns) {
     InterlockedDecrement(&g_dw_waiters);
     return done;
 }
+/* Issue 257: a poll, SyncWait with timeout 0. B3 spins on one, with nothing between the calls, until an object's fence
+ * has finished (0x7100b986d4: while (!f_7100d02e80(x)), which calls SyncWait(sync, 0) and takes 0 or 1 as yes): once a
+ * frame in play, and for as long as the GPU needs when it is behind. As a job each question stood behind the batch being
+ * replayed (a Chapter 1 ride at 120: 3.9 ms of the game's thread per frame, with the fence finished long before; a GTX
+ * 1660 Ti behind in a cutscene: 398 jobs a frame). The fence has run and R.done says its submission has not finished:
+ * the caller waits here for R.done to move (the render thread keeps it current during a replay and wakes the waiters,
+ * nvn_front_done_moved), 1 ms at most, and gets 0, signalled, or 2, timeout expired. Only while the render thread is busy:
+ * idle, nobody moves R.done, and the job asks the driver at once. -1: the job. WT_SYNC_POLL=0: always the job, as before. */
+static int sync_poll_on(void) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("WT_SYNC_POLL") && !atoi(getenv("WT_SYNC_POLL")));
+    return on;
+}
+static int sync_poll_here(const SyncObj *o) {
+    if (!sync_poll_on() || o->dead || o->unsafe || !o->posted || o->posted != o->ran) return -1;
+    if (!*(Job *volatile *)&g_job_head && !g_rt_cur) return -1;
+    InterlockedIncrement(&g_dw_waiters);
+    AcquireSRWLockExclusive(&g_dw_lock);
+    int done = sync_fast_done(o);
+    if (!done) { SleepConditionVariableSRW(&g_dw_cv, &g_dw_lock, 1, 0); done = sync_fast_done(o); }
+    ReleaseSRWLockExclusive(&g_dw_lock);
+    InterlockedDecrement(&g_dw_waiters);
+    return done ? 0 : 2;
+}
 static void job_sync_wait(void *arg) {
     SyncJob *j = arg;
     if (!j->o->s) { j->result = 3; return; }            /* never fenced: NVN_SYNC_WAIT_RESULT_FAILED */
@@ -5222,13 +5343,36 @@ static void sync_wait(Ctx *c) {                         /* (sync, timeoutNs) -> 
     SyncObj *o = hobj(A0, K_SYNC);
     SyncJob j = {o, 0, A1, 3};
     LONG64 sw0 = 0;
+    int poll;
+    static _Thread_local const SyncObj *t_poll_o;       /* [witchtime] issue 257: back-to-back timeout-0 spin on the same unsignalled fence while the render thread is idle */
+    static _Thread_local void *t_poll_s;
+    static _Thread_local LONG64 t_poll_t;
+    static LONG64 g_poll_lim;
     if (o && fastsync_on() && o == g_window_sync && !o->posted) { j.result = 3; InterlockedIncrement64(&g_fs[0]); }      /* finding 138: see fastsync_on */
-    else if (o && fastsync_on() && o != g_window_sync && sync_fast_done(o)) { j.result = 0; InterlockedIncrement64(&g_fs[1]); }
-    else if (o && fastsync_on() && o != g_window_sync && (sw0 = pf_now(), sync_wait_here(o, A1))) { j.result = 1; InterlockedIncrement64(&g_fs[8]); InterlockedExchangeAdd64(&g_fs[9], pf_now() - sw0); }
+    else if (o && fastsync_on() && o != g_window_sync && sync_fast_done(o)) { j.result = 0; InterlockedIncrement64(&g_fs[1]); if (t_poll_o == o) t_poll_o = NULL; }
+    else if (o && fastsync_on() && o != g_window_sync && !A1 && (poll = sync_poll_here(o)) >= 0) { j.result = poll; InterlockedIncrement64(&g_fs[11]); if (poll != 2 && t_poll_o == o) t_poll_o = NULL; }
+    else if (o && fastsync_on() && o != g_window_sync && (sw0 = pf_now(), sync_wait_here(o, A1))) { j.result = 1; InterlockedIncrement64(&g_fs[8]); InterlockedExchangeAdd64(&g_fs[9], pf_now() - sw0); if (t_poll_o == o) t_poll_o = NULL; }
     else if (o) {
         if (fastsync_on() && o != g_window_sync) InterlockedIncrement64(&g_fs[o->dead || o->unsafe || !o->posted ? 6 : o->posted != o->ran ? 4 : A1 < 1000000000ull ? 10 : 5]);
+        int spin = 0;
+        if (fastsync_on() && sync_poll_on() && o != g_window_sync && !A1 && !o->dead && !o->unsafe && o->posted && o->posted == o->ran) {
+            if (!g_poll_lim) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_poll_lim = f.QuadPart / 2000; if (!g_poll_lim) g_poll_lim = 1; }      /* 0.5 ms */
+            void *sv = *(void *volatile *)&o->s;
+            if (sv && t_poll_o == o && t_poll_s == sv && pf_now() - t_poll_t <= g_poll_lim) {
+                j.timeout = 1000000ull;                 /* sleep up to 1 ms in vkWaitForFences instead of 30k+ jobs/s when the GPU is behind and the render thread is idle */
+                j.flags = 1;
+                spin = 1;
+            }
+        }
         gl_run(g_rb->sync_wait, &j);
         if (GetCurrentThreadId() != g_render_tid) jw_add(o == g_window_sync ? 0 : 1 + (j.result & 3), t_jw);      /* finding 138 */
+        if (!A1 && o != g_window_sync) {
+            if (j.result == 2 && !o->dead && !o->unsafe && o->posted && o->posted == o->ran) {
+                t_poll_o = o; t_poll_s = *(void *volatile *)&o->s; t_poll_t = pf_now();
+            } else if (spin || t_poll_o == o) {
+                t_poll_o = NULL;
+            }
+        }
     }
     if (o && o == g_window_sync && A1 && j.result == 3) {      /* P3 round 3: the window texture's sync (never fenced by us): it is free at the refresh that shows the queued frame (display.c) */
         if (l1_pipe_wait()) j.result = 1; else {      /* L1 round 2: pipe mode does not hold here */
@@ -5411,6 +5555,7 @@ static void spool_finalize(Ctx *c) {
     if (!sp) return;
     AcquireSRWLockExclusive(&g_pool_lock);
     sp->count = 0;                                      /* the record itself stays: recorded SetSamplerPool commands may still name it */
+    g_pool_gen++;
     ReleaseSRWLockExclusive(&g_pool_lock);
     wr32(A0 + 8, 0);
     nvn_label_drop(A0);
@@ -5534,6 +5679,7 @@ static void tpool_finalize(Ctx *c) {
     if (!tp) return;
     AcquireSRWLockExclusive(&g_pool_lock);
     tp->count = 0;                                      /* the record itself stays: recorded SetTexturePool commands may still name it */
+    g_pool_gen++;
     ReleaseSRWLockExclusive(&g_pool_lock);
     wr32(A0 + 8, 0);
     nvn_label_drop(A0);
@@ -5804,53 +5950,75 @@ static const TexPackEntry *pack_find(const Tex *t, const uint8_t *src) {
  * job second frees it (owner). With the BC7 pack a job finds the texture there instead (bc7 = 1: out holds BC7 blocks).
  * WT_TEXPREP_THREADS=<n> (default 3, 0 = at the draw, as before); WT_TEXPREP_CHECK=1 (test) decodes again at the draw and
  * compares; WT_TEXPACK_CHECK=1 (test) compares the pack's texels with the decode and prints the worst level. */
-typedef struct TexPrep { struct TexPrep *next; Tex *t; const uint8_t *src; size_t size, bytes; uint8_t *snap, *out; volatile LONG owner; int ok, bc7; } TexPrep;
+typedef struct TexPrep { struct TexPrep *next; Tex *t; const uint8_t *src; size_t size, bytes; uint8_t *snap, *out; volatile LONG owner; int ok, kind; } TexPrep;
 static TexPrep *g_tp_head, *g_tp_tail;
 static CRITICAL_SECTION g_tp_lock;
 static HANDLE g_tp_go;
 static int g_tp_n = -1;
 static volatile LONG64 g_tp_held;                  /* bytes in finished jobs: a texture made at its use later than this is decoded there */
+static volatile LONG64 g_pack_miss_rgba;           /* #215: cumulative RGBA8 bytes kept lossless for pack-miss (mod) ASTC textures */
 static LONG64 g_tp_hit, g_tp_stale, g_tp_late, g_tp_diff;
 #define TP_HELD_MAX (512ll << 20)
+#define PACK_MISS_RGBA_MAX (256ll << 20)
+static size_t tex_rgba_bytes(const Tex *t, const TexLayout *L, int levels) {
+    size_t n = 0;
+    for (int l = 0; l < levels && l < L->levels; l++) n += (size_t)L->layers * (size_t)L->lvl_w[l] * (size_t)L->lvl_h[l] * 4;
+    (void)t;
+    return n;
+}
 static void tp_free(TexPrep *j) { if (j->ok) InterlockedAdd64(&g_tp_held, -(LONG64)(j->bytes + j->size)); free(j->snap); free(j->out); free(j); }
 static void tp_decode(TexPrep *j) {
     Tex *t = j->t;
     TexLayout L;
-    size_t total = 0, tmp_n = 0;
+    size_t total_bc = 0, total_rgba = 0, max_lin = 0, tmp_n = 0;
     tex_lay(&t->b, &L);
     int levels = nvn_front_tex_levels(t);
     for (int l = 0; l < levels && l < L.levels; l++) {
         size_t lin = L.lvl_linear_size[l], rgba = (size_t)L.lvl_w[l] * L.lvl_h[l] * 4;
-        total += (size_t)L.layers * ((L.lvl_w[l] + 3) / 4) * ((L.lvl_h[l] + 3) / 4) * 16;
+        total_bc += (size_t)L.layers * ((L.lvl_w[l] + 3) / 4) * ((L.lvl_h[l] + 3) / 4) * 16;
+        total_rgba += (size_t)L.layers * rgba;
+        if (lin > max_lin) max_lin = lin;
         if (lin + rgba > tmp_n) tmp_n = lin + rgba;
     }
-    uint8_t *tmp = malloc(tmp_n), *o;
-    j->snap = malloc(j->size); o = j->out = malloc(total);
-    if (!tmp || !j->snap || !o) { free(tmp); return; }
+    j->snap = malloc(j->size);
+    if (!j->snap) return;
     memcpy(j->snap, j->src, j->size);
+    int use_rgba = 0;
     if (pack_on()) {
         const TexPackEntry *e = pack_find(t, j->snap);
-        if (e && e->raw == total && tex_pack_read(e, o)) {
-            free(tmp);
-            InterlockedIncrement64(&g_pack_hit);
-            j->bytes = total; j->bc7 = j->ok = 1;
-            InterlockedAdd64(&g_tp_held, (LONG64)(total + j->size));
-            return;
+        if (e && e->raw == total_bc) {
+            j->out = malloc(total_bc);
+            if (j->out && tex_pack_read(e, j->out)) {
+                InterlockedIncrement64(&g_pack_hit);
+                j->bytes = total_bc; j->kind = 3; j->ok = 1;
+                InterlockedAdd64(&g_tp_held, (LONG64)(total_bc + j->size));
+                return;
+            }
+            free(j->out); j->out = NULL;
         }
         InterlockedIncrement64(&g_pack_miss);
+        use_rgba = g_pack_miss_rgba + (LONG64)total_rgba <= PACK_MISS_RGBA_MAX;
     }
+    size_t out_total = use_rgba ? total_rgba : total_bc;
+    uint8_t *tmp = malloc(use_rgba ? max_lin : tmp_n), *o = j->out = malloc(out_total);
+    if (!tmp || !o) { free(tmp); return; }
     for (int layer = 0; layer < L.layers; layer++)
         for (int l = 0; l < levels && l < L.levels; l++) {
             const uint8_t *p = tex_level_ptr(&L, j->snap, l, layer);
             if (p + L.lvl_size[l] > j->snap + j->size) { free(tmp); return; }
             tex_deswizzle_level(&L, l, p, tmp);
-            tex_decode_rgba8(t->b.format, tmp, L.lvl_w[l], L.lvl_h[l], tmp + L.lvl_linear_size[l]);
-            tex_encode_bc3(tmp + L.lvl_linear_size[l], L.lvl_w[l], L.lvl_h[l], o);
-            o += (size_t)((L.lvl_w[l] + 3) / 4) * ((L.lvl_h[l] + 3) / 4) * 16;
+            if (use_rgba) {
+                tex_decode_rgba8(t->b.format, tmp, L.lvl_w[l], L.lvl_h[l], o);
+                o += (size_t)L.lvl_w[l] * L.lvl_h[l] * 4;
+            } else {
+                tex_decode_rgba8(t->b.format, tmp, L.lvl_w[l], L.lvl_h[l], tmp + L.lvl_linear_size[l]);
+                tex_encode_bc3(tmp + L.lvl_linear_size[l], L.lvl_w[l], L.lvl_h[l], o);
+                o += (size_t)((L.lvl_w[l] + 3) / 4) * ((L.lvl_h[l] + 3) / 4) * 16;
+            }
         }
     free(tmp);
-    j->bytes = total; j->ok = 1;
-    InterlockedAdd64(&g_tp_held, (LONG64)(total + j->size));
+    j->bytes = out_total; j->kind = use_rgba ? 1 : 2; j->ok = 1;
+    InterlockedAdd64(&g_tp_held, (LONG64)(out_total + j->size));
 }
 static DWORD WINAPI tp_worker(LPVOID a) {
     (void)a;
@@ -5898,14 +6066,25 @@ int nvn_front_tex_prep(Tex *t, size_t *bytes) {
     for (int k = 1; k < g_tp_n && g_tp_head; k++) SetEvent(g_tp_go);
     return 0;
 }
-/* A new image: 1 = it takes BC7, because the pack has this texture. What a finished job found holds; a read at the use then
- * finds the same bytes, or (the game wrote them meanwhile) tex_encode_bc7 makes the blocks. */
+/* A new ASTC image while the BC7 pack is on: 3 = BC7 from the pack; 1 = lossless RGBA8 (a pack miss, e.g. a mod texture,
+ * kept out of lossy BC3 while within PACK_MISS_RGBA_MAX); 0 = BC3 (pack off, or over the RGBA8 cap). What a finished job
+ * found holds; a read at the use then finds the same bytes, or (for BC7 rewritten by the game) tex_encode_bc7 makes blocks. */
 int nvn_front_tex_bc7(Tex *t) {
     if (!pack_on()) return 0;
     TexPrep *j = t->prep;
-    if (j && j->owner && j->ok) return j->bc7;
+    if (j && j->owner && j->ok) {
+        if (j->kind == 3) return 3;
+        if (j->kind == 1) { InterlockedAdd64(&g_pack_miss_rgba, (LONG64)j->bytes); return 1; }
+        return 0;
+    }
     const uint8_t *src = t->b.packaged ? P(t->b.packaged) : t->mem;
-    return src && t->data_size && (t->b.packaged || !t->limit || src + t->data_size <= t->limit) && pack_find(t, src) != NULL;
+    if (!src || !t->data_size || (!t->b.packaged && t->limit && src + t->data_size > t->limit)) return 0;
+    if (pack_find(t, src) != NULL) return 3;
+    TexLayout L;
+    tex_lay(&t->b, &L);
+    size_t rgba = tex_rgba_bytes(t, &L, nvn_front_tex_levels(t));
+    if (g_pack_miss_rgba + (LONG64)rgba <= PACK_MISS_RGBA_MAX) { InterlockedAdd64(&g_pack_miss_rgba, (LONG64)rgba); return 1; }
+    return 0;
 }
 void nvn_front_tex_prep_drop(Tex *t) {
     TexPrep *j = t->prep;
@@ -5949,8 +6128,8 @@ int nvn_front_tex_read(Tex *t, int decode, nvn_front_put_fn *put) {
     TexLayout L;
     tex_lay(b, &L);
     int levels = nvn_front_tex_levels(t);
-    TexPrep *pj = decode >= 2 ? tp_take(t, src) : NULL;
-    if (pj && pj->bc7 != (decode == 3)) { tp_free(pj); pj = NULL; }      /* blocks of the other format: not for this image */
+    TexPrep *pj = decode >= 1 ? tp_take(t, src) : NULL;
+    if (pj && pj->kind != decode) { tp_free(pj); pj = NULL; }      /* data of another format: not for this image */
     const uint8_t *pb = pj ? pj->out : NULL;
     uint8_t *pack = NULL;
     {   /* TEST ONLY: WT_TEXPACK_REDO=1: every second texture as if the game had changed it after the image was made */
@@ -5972,11 +6151,11 @@ encode:
             if (pb) {
                 static int chk = -1, pchk = -1;
                 if (chk < 0) { chk = getenv("WT_TEXPREP_CHECK") != NULL; pchk = getenv("WT_TEXPACK_CHECK") != NULL; }
-                if (chk && decode == 2) {      /* TEST ONLY */
+                if (chk && (decode == 1 || decode == 2)) {      /* TEST ONLY */
                     if (need > tmp_cap) { tmp_cap = need * 2; tmp = realloc(tmp, tmp_cap); }
                     tex_deswizzle_level(&L, l, p, tmp);
-                    decode_par(b->format, tmp, L.lvl_w[l], L.lvl_h[l], tmp + lin, tmp + lin + rgba);
-                    if (memcmp(tmp + lin + rgba, pb, bc3)) g_tp_diff++;
+                    decode_par(b->format, tmp, L.lvl_w[l], L.lvl_h[l], tmp + lin, decode == 2 ? tmp + lin + rgba : NULL);
+                    if (memcmp(decode == 1 ? tmp + lin : tmp + lin + rgba, pb, decode == 1 ? rgba : bc3)) g_tp_diff++;
                 }
                 if (pchk && decode == 3) {     /* TEST ONLY: the pack's level against the ASTC decode, RGBA */
                     if (need > tmp_cap) { tmp_cap = need * 2; tmp = realloc(tmp, tmp_cap); }
@@ -5989,8 +6168,9 @@ encode:
                     if (db < g_pack_worst) g_pack_worst = db;
                     if (db < 30) { g_pack_lowq++; printf("nvn_vk_tex: TEST: format 0x%x %dx%d level %d: %.1f dB against the decode\n", b->format, L.lvl_w[l], L.lvl_h[l], l, db); }
                 }
-                put(t, l, layer, L.lvl_w[l], L.lvl_h[l], 1, pb, bc3, 0, 0);
-                pb += bc3;
+                size_t out_n = decode == 1 ? rgba : bc3;
+                put(t, l, layer, L.lvl_w[l], L.lvl_h[l], 1, pb, out_n, decode == 1, 0);
+                pb += out_n;
                 g_st.tex_bytes += (LONG64)lin;
                 continue;
             }
@@ -6026,6 +6206,9 @@ encode:
     free(pack);
     return 1;
 }
+/* #257: what nvn_front_handle answers for a pool pair and a handle stays the same while this number does (the texture's
+ * `dead` apart): the Vulkan renderer asks once per binding, not once per draw (resolve_sampler). */
+LONG64 nvn_front_pool_gen(void) { return g_pool_gen; }
 int nvn_front_handle(TexPool *tp, SamplerPool *sp, uint64_t nh, Tex **t, View *v, SamplerParams *p) {
     uint32_t tid = (uint32_t)nh & 0xfffff, sid = (uint32_t)(nh >> 20) & 0xfff;
     int r = 0;

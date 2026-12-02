@@ -1,5 +1,6 @@
-//! The `li        .map(|n| (n.strip_prefix("gen/").map_or_else(|| rt.join(n), |g| crate::layout::gen(repo).join(g)), objt.joink` step: build/game.so (Windows: game.dll) from the lifted objects and the player's own tables, beside the
-//! runtime (libwitchtime.so, witch-time-game, libwt_glslang.so; Windows: witch-time-game.exe, wt_glslang.dll).
+//! The `link` step: build/game.so (Windows: game.dll, macOS: game.dylib) from the lifted objects and the player's own tables, beside the
+//! runtime (libwitchtime.so, witch-time-game, libwt_glslang.so; Windows: witch-time-game.exe, wt_glslang.dll; macOS:
+//! libwitchtime.dylib, witch-time-game, libwt_glslang.dylib).
 //!
 //! The runtime holds nothing from the dump: the few values it needs from it (runtime/split) are data in game.so
 //! (runtime/wt_tables.c, with gen/sdkdata.c and gen/sdklift_gen.c). So a release ships the runtime prebuilt (prebuilt/,
@@ -13,6 +14,12 @@
 //! start-up code and imports the few C functions it calls from the UCRT, which every Windows 10 and 11 has, through
 //! mingw-w64's libucrtbase.a (shipped in prebuilt/). So the player's PC needs only clang and lld there too, and builds
 //! the runtime itself only in a checkout (with llvm-mingw, SDL3, the Vulkan headers and glslang).
+//!
+//! macOS: Linux's split with Mach-O's means. A library there names the library each of its symbols comes from, which
+//! neither side can do for the other, so both are linked with `-undefined dynamic_lookup`: the symbols are looked up
+//! among everything loaded when the game starts. libwitchtime.dylib names game.dylib as a library it needs (a stand-in of
+//! that name at link time), so loading the runtime loads the game beside it. Apple's linker refuses a library without
+//! libSystem, so game.dylib links against it, which needs the macOS SDK (the Command Line Tools) on the player's Mac.
 
 use crate::compile::{run, tail};
 use crate::target::Target;
@@ -49,6 +56,7 @@ const HOST_SOURCES: &[&str] = &[
     "nnmovie.c",
     "nnmisc.c",
     "nnaudio.c",
+    "plat_audio_sdl.c", // Linux/macOS/Android: the only sound path; Windows: fallback when waveOutOpen fails (issue 182)
     "nnmovie_mf.c",
     "nniostream.c",
     "nncxxrt.c",
@@ -69,12 +77,39 @@ const HOST_SOURCES: &[&str] = &[
     "watch.c",
     "pkz_dump.c",
     "gamedll.c",
+    "native.c", // Android: main's own code in place
+    "game_tbl.c", // Android: the game's table file
     "pcmenu.c",
     "options_row.c",
     "prompts.c",
     "presence.c",
+    "achievements.c",
 ];
-const POSIX_SOURCES: &[&str] = &["plat_posix.c", "plat_audio_sdl.c"];
+/// RecompAchievements SDK (runtime/third_party/rl_achievements, github.com/elripalda/RecompAchievements)
+const RL_ACH_SOURCES: &[&str] = &[
+    "third_party/rl_achievements/src/rl_achievements.c",
+    "third_party/rl_achievements/third_party/cjson/cJSON.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_alloc.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_condition.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_condset.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_consoleinfo.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_format.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_lboard.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_memref.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_operand.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_richpresence.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_runtime.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_runtime_progress.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_trigger.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_typed_value.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_validate.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/runtime/rc_value.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/util/md5.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/util/rc_compat.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/util/rc_util.c",
+    "third_party/rl_achievements/third_party/rcheevos/src/util/rc_version.c",
+];
+const POSIX_SOURCES: &[&str] = &["plat_posix.c"];
 /// the player's tables, compiled on their PC into game.so: the dump's sdk data, the lifted sdk code, and the values
 /// the runtime reads (runtime/split)
 pub const TABLE_SOURCES: &[&str] = &["gen/sdkdata.c", "gen/sdklift_gen.c", "wt_tables.c"];
@@ -85,6 +120,29 @@ const LIBS: &[&str] = &[
     "-ldl",
     "-lpthread",
     "-lm",
+    "-lavformat",
+    "-lavcodec",
+    "-lswscale",
+    "-lswresample",
+    "-lavutil",
+];
+/// Android: SDL3, FFmpeg (built with the NDK in CI) and bionic; no OpenGL (the GL back end's functions are all null there,
+/// plat.h wglGetProcAddress), no libpthread (in libc)
+const ANDROID_LIBS: &[&str] = &["-lSDL3", "-ldl", "-lm", "-llog", "-landroid", "-lavformat", "-lavcodec", "-lswscale", "-lswresample", "-lavutil"];
+/// clang's compiler-rt builtins for AArch64 Android, shipped with the runtime: the player's bundled clang has none for
+/// that target, and game.so links no C library (`builtins` below)
+const ANDROID_BUILTINS: &str = "libclang_rt.builtins-aarch64-android.a";
+/// the NDK's stand-ins for bionic (symbol tables only), shipped with the runtime: game.so names them as its needs, so that
+/// Android's linker, which resolves every symbol when the app loads game.so, finds its C functions
+const ANDROID_LIBC_STUBS: &[&str] = &["libc.so", "libm.so", "libdl.so"];
+/// macOS: SDL3 and FFmpeg (Homebrew's), and the system's OpenGL framework for the GL names nvn_gl.c refers to
+const MAC_LIBS: &[&str] = &[
+    "-lSDL3",
+    "-framework",
+    "OpenGL",
+    "-framework",
+    "Foundation", // NSProcessInfo, through the Objective-C runtime (display.c no_app_nap)
+    "-lobjc",
     "-lavformat",
     "-lavcodec",
     "-lswscale",
@@ -120,16 +178,18 @@ const GLSLANG_LIBS: &str = "-lglslang -lglslang-default-resource-limits";
 const GAME_EXPORTS: (&[&str], &[&str]) = (
     &["game_bind", "game_eh_bind"],
     &[
-        "game_cutscene_fps",
         "game_model_lod",
         "game_rebind",
         "game_rebind_on",
         "game_rebind_live",
         "game_presence",
         "game_hud_centre",
+        "game_opt_five",
+        "game_training_inf_hp",
         "game_fsr_w",
         "game_fsr_h",
         "game_fsr_phases",
+        "game_mv_pairs",
         "sdk_data",
         "sdk_data_count",
         "sdk_fns",
@@ -181,9 +241,16 @@ fn runtime_files(t: Target) -> &'static [&'static str] {
     match t {
         Target::Linux => &["libwitchtime.so", "witch-time-game", "libwt_glslang.so", "game_shim_eh.o"],
         Target::Windows => &["witch-time-game.exe", "wt_glslang.dll", "game_shim_eh.o", UCRT_IMPLIB],
+        Target::MacOS => &["libwitchtime.dylib", "witch-time-game", "libwt_glslang.dylib", "game_shim_eh.o"],
+        Target::Android => &["libwitchtime.so", "libwt_glslang.so", "libgame.so", "game_shim_eh.o", ANDROID_BUILTINS, "libc.so", "libm.so", "libdl.so"],
     }
 }
 pub const PREBUILT: &str = "prebuilt";
+/// where a release ships the prebuilt runtime: prebuilt/ for this system, prebuilt-android/ for the Android build the
+/// player's PC links game.so for
+pub fn prebuilt_dir(repo: &Path, t: Target) -> PathBuf {
+    repo.join(if t == Target::host() { PREBUILT.to_string() } else { format!("{}-{}", PREBUILT, t.name()) })
+}
 
 fn s(p: &Path) -> String {
     p.to_string_lossy().into_owned()
@@ -200,7 +267,8 @@ pub fn freestanding(repo: &Path) -> Vec<String> {
 
 /// the player's tables' flags after the target's, without the header folders (check-freestanding uses them too)
 pub fn table_flags(t: Target) -> Vec<String> {
-    let mut flags = strs(&["-O1", "-g", "-Wno-everything", "-fno-strict-aliasing", "-mcx16"]);
+    let mut flags = strs(&["-O1", "-g", "-Wno-everything", "-fno-strict-aliasing"]);
+    flags.extend(t.cpu());
     if !t.windows() {
         flags.extend(strs(&["-fPIC", "-D__declspec(x)="]));
     }
@@ -324,19 +392,40 @@ pub fn build_runtime(
     if !t.windows() {
         flags.extend(["-I".to_string(), s(&rt.join("posix"))]);
     }
-    flags.extend(strs(&["-O1", "-g", "-Wno-everything", "-fno-strict-aliasing", "-mcx16"]));
+    if t.macos() {
+        flags.extend(["-I".to_string(), s(&rt.join("macos"))]); // what glibc and Mesa have and macOS lacks (malloc.h, GL/gl.h)
+    }
+    flags.extend(strs(&["-O1", "-g", "-Wno-everything", "-fno-strict-aliasing"]));
+    flags.extend(t.cpu());
+    flags.extend(t.lib_dirs());
     if t.windows() {
         flags.push("-gcodeview".into()); // debug information in a PDB beside the program (crash addresses -> source)
     }
-    for d in [rt.join("split"), rt.clone(), rt.join("gen_static"), install_inc.to_path_buf()] {
+    for d in [
+        rt.join("split"),
+        rt.clone(),
+        rt.join("gen_static"),
+        install_inc.to_path_buf(),
+        rt.join("third_party/rl_achievements/include"),
+        rt.join("third_party/rl_achievements/third_party/cjson"),
+        rt.join("third_party/rl_achievements/third_party/rcheevos/include"),
+        rt.join("third_party/rl_achievements/third_party/rcheevos/src"),
+    ] {
         flags.extend(["-I".into(), s(&d)]);
     }
+    flags.push("-DRC_DISABLE_LUA".into());
     flags.extend(strs(&[
         "-Dfn_table=(*game_fn_table_p)",
         "-Dfn_table_count=(*game_fn_table_count_p)",
         "-Ddyn_syms=(*game_dyn_syms_p)",
         "-Ddyn_sym_count=(*game_dyn_sym_count_p)",
     ]));
+    // the release's name for the "version:" line of the game's log (gfx_options.c); the environment, so not in the sources' hash
+    if let Ok(v) = std::env::var("WT_VERSION") {
+        if !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+            flags.push(format!("-DWT_VERSION=\"{}\"", v));
+        }
+    }
     if t.windows() {
         // mingw-w64 defaults to Windows 7; every thread-local must stay one (finding 100)
         flags.extend(strs(&["-D_WIN32_WINNT=0x0A00", "-Werror=unknown-attributes"]));
@@ -349,7 +438,16 @@ pub fn build_runtime(
         "-Werror=int-conversion",
     ]));
     let t0 = Instant::now();
-    let sources: Vec<&str> = HOST_SOURCES.iter().chain(if t.windows() { &[][..] } else { POSIX_SOURCES }).cloned().collect();
+    let mut sources: Vec<&str> = HOST_SOURCES
+        .iter()
+        .chain(RL_ACH_SOURCES.iter())
+        .chain(if t.windows() { &[][..] } else { POSIX_SOURCES })
+        .cloned()
+        .collect();
+    if t.android() {
+        sources.push("wt_main.c"); // SDL_main, called by the app's SDLActivity: the library is the program
+        sources.push("posix/gl_android.c"); // the GL 1.1 functions the GL back end calls: no desktop GL there
+    }
     let jobs: Vec<(PathBuf, PathBuf)> = sources
         .iter()
         .map(|n| (rt.join(n), objdir.join(format!("{}.obj", Path::new(n).file_stem().unwrap().to_string_lossy()))))
@@ -370,7 +468,8 @@ pub fn build_runtime(
 
     // 2. game.so's own part of the runtime: the calls back into the host, the landing-pad resume, host versions of
     // game functions (on Windows also game.dll's entry point: it is linked without the C runtime)
-    let mut a = strs(&["-c", "-O1", "-w", "-mcx16"]);
+    let mut a = strs(&["-c", "-O1", "-w"]);
+    a.extend(t.cpu());
     a.extend(if t.windows() {
         strs(&["-DWT_GAME_NOSTDLIB"])
     } else {
@@ -385,6 +484,9 @@ pub fn build_runtime(
 
     if t.windows() {
         return build_runtime_windows(repo, &cl, &jobs, out, objdir, log);
+    }
+    if t.macos() {
+        return build_runtime_macos(repo, &cl, &jobs, out, &stub, log);
     }
 
     // 3. libwitchtime.so, needing game.so (beside it, rpath $ORIGIN), linked against an empty one of that name: the
@@ -410,7 +512,8 @@ pub fn build_runtime(
     a.extend(jobs.iter().map(|j| s(&j.1)));
     a.extend(["-Xlinker".into(), "--no-as-needed".into(), s(&stub.join("game.so"))]);
     a.extend(strs(&["-Xlinker", "-rpath=$ORIGIN", "-Xlinker", "-soname=libwitchtime.so"]));
-    a.extend(strs(LIBS));
+    a.push(format!("-L{}", s(out))); // the libraries shipped beside it (CI copies them there first; the NDK's clang ignores LIBRARY_PATH)
+    a.extend(strs(if t.android() { ANDROID_LIBS } else { LIBS }));
     a.extend(["-o".into(), s(&host)]);
     let (code, o, _) = cl.run(&a);
     log(format!("libwitchtime.so: link exit {}", code.unwrap_or(-1)));
@@ -419,18 +522,57 @@ pub fn build_runtime(
         return Err("libwitchtime.so did not link".into());
     }
 
-    // 4. witch-time-game: the same runtime as a program of its own (the launcher starts it when it cannot load the
-    // library); what libwitchtime.so needs from game.so is resolved when it runs
-    let exe = out.join("witch-time-game");
-    let mut a = strs(&["-fuse-ld=lld", "-g"]);
-    a.extend([s(&rt.join("wt_main.c")), s(&host)]);
-    a.extend(strs(&["-Xlinker", "-rpath=$ORIGIN", "-Xlinker", "--allow-shlib-undefined", "-o"]));
-    a.push(s(&exe));
-    let (code, o, _) = cl.run(&a);
-    log(format!("witch-time-game: link exit {}", code.unwrap_or(-1)));
-    if code != Some(0) {
-        log(tail(&o, 3000).to_string());
-        return Err("witch-time-game did not link".into());
+    if t.android() {
+        // the app loads the library: no program. The builtins go to the player's PC, for game.so's link
+        let b = cl.builtins().ok_or("the NDK's clang has no compiler-rt builtins for aarch64-linux-android")?;
+        fs::copy(&b, out.join(ANDROID_BUILTINS)).map_err(|e| format!("{}: {}", b, e))?;
+        for l in ANDROID_LIBC_STUBS {
+            let (_, p, _) = cl.run(&[format!("-print-file-name={}", l)]);
+            fs::copy(p.trim(), out.join(l)).map_err(|e| format!("{} ({}): {}", l, p.trim(), e))?;
+        }
+        // [witchtime] the app's own game library (game_tables.c): the overrides, storage for the tables the phone makes
+        // of the dump, and the game's functions the overrides call, which run in place (native.c)
+        let shim_c = fs::read_to_string(rt.join("game_shim_eh.c")).map_err(|e| e.to_string())?;
+        let mut c = String::from("#include \"game_tables.c\"\n");
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, _) in shim_c.match_indices("f_71") {
+            let name: String = shim_c[i..].chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect();
+            if seen.insert(name.clone()) {
+                c += &format!("void {}(Ctx *c) {{ call_indirect(c, 0x{}ULL); }}\n", name, &name[2..]);
+            }
+        }
+        let generic = objdir.join("game_generic.c");
+        fs::write(&generic, c).map_err(|e| e.to_string())?;
+        let mut a = strs(&["-c", "-O1", "-w", "-fPIC", "-D__declspec(x)="]);
+        a.extend(t.cpu());
+        a.extend(["-I".into(), s(&rt), s(&generic), "-o".into(), s(&objdir.join("game_generic.o"))]);
+        let (code, o, _) = cl.run(&a);
+        if code != Some(0) {
+            log(tail(&o, 3000).to_string());
+            return Err("game_tables.c did not compile".into());
+        }
+        let mut a = strs(&["-shared", "-nostdlib", "-fuse-ld=lld", "-Xlinker", "-soname=game.so"]);
+        a.extend([s(&out.join("game_shim_eh.o")), s(&objdir.join("game_generic.o")), format!("-L{}", s(out)), "-lc".into(), "-lm".into(), "-ldl".into(), b.clone(), "-o".into(), s(&out.join("libgame.so"))]);
+        let (code, o, _) = cl.run(&a);
+        log(format!("libgame.so: exit {}", code.unwrap_or(-1)));
+        if code != Some(0) {
+            log(tail(&o, 3000).to_string());
+            return Err("libgame.so did not link".into());
+        }
+    } else {
+        // 4. witch-time-game: the same runtime as a program of its own (the launcher starts it when it cannot load the
+        // library); what libwitchtime.so needs from game.so is resolved when it runs
+        let exe = out.join("witch-time-game");
+        let mut a = strs(&["-fuse-ld=lld", "-g"]);
+        a.extend([s(&rt.join("wt_main.c")), s(&host)]);
+        a.extend(strs(&["-Xlinker", "-rpath=$ORIGIN", "-Xlinker", "--allow-shlib-undefined", "-o"]));
+        a.push(s(&exe));
+        let (code, o, _) = cl.run(&a);
+        log(format!("witch-time-game: link exit {}", code.unwrap_or(-1)));
+        if code != Some(0) {
+            log(tail(&o, 3000).to_string());
+            return Err("witch-time-game did not link".into());
+        }
     }
 
     // 5. the shader compiler shim; LoadLibraryA("wt_glslang.dll") opens it beside the program
@@ -439,12 +581,83 @@ pub fn build_runtime(
     let mut a = strs(&["-shared", "-fPIC", "-O2", "-w", "-D_GNU_SOURCE", "-D__declspec(x)=", "-I"]);
     a.extend([s(&rt.join("posix")), "-I".into(), s(&rt), s(&rt.join("vk_glslang_shim.c"))]);
     a.extend(glslang.split_whitespace().map(String::from));
+    if t.android() {
+        a.push(s(&host)); // its InitOnceExecuteOnce: Android's linker does not show a library opened later what the app loaded
+    }
     a.extend(["-o".into(), s(&so)]);
     let (code, o, _) = cl.run(&a);
     log(format!("libwt_glslang.so: exit {}", code.unwrap_or(-1)));
     if code != Some(0) {
         log(tail(&o, 3000).to_string());
         return Err("libwt_glslang.so did not build".into());
+    }
+    Ok(())
+}
+
+/// steps 3 to 5 of build_runtime for macOS (the module comment has the linking)
+fn build_runtime_macos(repo: &Path, cl: &Clang, jobs: &[(PathBuf, PathBuf)], out: &Path, stub: &Path, log: &mut dyn FnMut(String)) -> Result<(), String> {
+    let rt = repo.join("runtime");
+    let name = |n: &str| ["-Xlinker".to_string(), "-install_name".into(), "-Xlinker".into(), format!("@rpath/{}", n)];
+    let beside = strs(&["-Xlinker", "-rpath", "-Xlinker", "@loader_path"]);
+    let lookup = strs(&["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"]);
+
+    // 3. libwitchtime.dylib, needing game.dylib (beside it), linked against an empty one of that name
+    let stand_in = stub.join("game.dylib");
+    let mut a = strs(&["-shared", "-x", "c", "/dev/null"]);
+    a.extend(name("game.dylib"));
+    a.extend(["-o".into(), s(&stand_in)]);
+    let (code, o, _) = cl.run(&a);
+    if code != Some(0) {
+        log(tail(&o, 3000).to_string());
+        return Err("the stand-in game.dylib did not link".into());
+    }
+    let host = out.join("libwitchtime.dylib");
+    let mut a = strs(&["-shared", "-g"]);
+    a.extend(jobs.iter().map(|j| s(&j.1)));
+    a.extend(lookup.iter().cloned());
+    a.extend(["-Xlinker".into(), "-needed_library".into(), "-Xlinker".into(), s(&stand_in)]);
+    a.extend(beside.iter().cloned());
+    a.extend(name("libwitchtime.dylib"));
+    a.extend(cl.t.lib_dirs());
+    a.extend(strs(MAC_LIBS));
+    a.extend(["-o".into(), s(&host)]);
+    let (code, o, _) = cl.run(&a);
+    log(format!("libwitchtime.dylib: link exit {}", code.unwrap_or(-1)));
+    if code != Some(0) {
+        log(tail(&o, 6000).to_string());
+        return Err("libwitchtime.dylib did not link".into());
+    }
+
+    // 4. witch-time-game: the same runtime as a program of its own
+    let exe = out.join("witch-time-game");
+    let mut a = strs(&["-g"]);
+    a.extend([s(&rt.join("wt_main.c")), s(&host)]);
+    a.extend(beside.iter().cloned());
+    a.extend(["-o".into(), s(&exe)]);
+    let (code, o, _) = cl.run(&a);
+    log(format!("witch-time-game: link exit {}", code.unwrap_or(-1)));
+    if code != Some(0) {
+        log(tail(&o, 3000).to_string());
+        return Err("witch-time-game did not link".into());
+    }
+
+    // 5. the shader compiler shim; LoadLibraryA("wt_glslang.dll") opens it beside the program
+    let so = out.join("libwt_glslang.dylib");
+    let glslang = std::env::var("WTBUILD_GLSLANG_LIBS").unwrap_or_else(|_| GLSLANG_LIBS.into());
+    let mut a = strs(&["-shared", "-fPIC", "-O2", "-w", "-D__declspec(x)=", "-I"]);
+    a.extend([s(&rt.join("posix")), "-I".into(), s(&rt.join("macos")), "-I".into(), s(&rt)]);
+    a.extend(cl.t.lib_dirs());
+    a.push(s(&rt.join("vk_glslang_shim.c")));
+    a.extend(glslang.split_whitespace().map(String::from));
+    a.extend(strs(&["-lSPIRV-Tools-opt", "-lSPIRV-Tools"])); // the optimizer the shim runs there (vk_glslang_shim.c)
+    a.extend(lookup.iter().cloned()); // InitOnceExecuteOnce is the runtime's (plat_posix.c)
+    a.extend(name("libwt_glslang.dylib"));
+    a.extend(["-o".into(), s(&so)]);
+    let (code, o, _) = cl.run(&a);
+    log(format!("libwt_glslang.dylib: exit {}", code.unwrap_or(-1)));
+    if code != Some(0) {
+        log(tail(&o, 3000).to_string());
+        return Err("libwt_glslang.dylib did not build".into());
     }
     Ok(())
 }
@@ -536,20 +749,15 @@ fn build_runtime_windows(repo: &Path, cl: &Clang, jobs: &[(PathBuf, PathBuf)], o
 
 /// game.so: the lifted objects, game_shim_eh.o and the player's tables, linked without the C library (what they call
 /// in it, and in the runtime, is found when the game starts). game.dll: the same, exporting its tables (game.def) and
-/// importing the C functions from the UCRT (`implibs`)
-fn link_game(
-    repo: &Path,
-    clang: &str,
-    t: Target,
-    env: &(dyn Fn(&mut Command) + Sync),
-    shim: &Path,
-    implibs: &[PathBuf],
-    log: &mut dyn FnMut(String),
-) -> Result<(), String> {
+/// importing the C functions from the UCRT. Android: the compiler-rt builtins and bionic's stand-ins the runtime build
+/// shipped (the bundled clang has neither for AArch64). `dir` holds game_shim_eh.o and those (prebuilt, or build/)
+fn link_game(repo: &Path, clang: &str, t: Target, env: &(dyn Fn(&mut Command) + Sync), dir: &Path, log: &mut dyn FnMut(String)) -> Result<(), String> {
     let cl = Clang { path: clang, t, env };
+    let shim = dir.join("game_shim_eh.o");
+    let archives: Vec<PathBuf> = runtime_files(t).iter().filter(|f| f.ends_with(".a")).map(|f| dir.join(f)).collect();
     let rt = repo.join("runtime");
-    let build = crate::layout::build(repo);
-    let (obj, objt) = (build.join("obj"), build.join("obj_tables"));
+    let build = t.out_dir(repo);
+    let (obj, objt) = (t.obj_dir(repo), crate::layout::build(repo).join("obj_tables"));
     fs::create_dir_all(&objt).map_err(|e| e.to_string())?;
 
     let mut flags = table_flags(t);
@@ -593,20 +801,29 @@ fn link_game(
         log(format!("{}: the old one is in use (a witch-time-game.exe still running?), moved to old/", name));
     }
     let t0 = Instant::now();
-    let mut a = strs(&["-shared", "-nostdlib", "-fuse-ld=lld"]);
-    if !t.windows() {
+    let mut a = if t.macos() {
+        // with libSystem (Apple's linker wants it in every library); the rest is looked up when the game starts
+        strs(&["-shared", "-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup", "-Xlinker", "-install_name", "-Xlinker", "@rpath/game.dylib"])
+    } else {
+        strs(&["-shared", "-nostdlib", "-fuse-ld=lld"])
+    };
+    if t == Target::Linux || t.android() {
         a.extend(strs(&["-Xlinker", "-soname=game.so"]));
     }
-    a.push(s(shim));
+    a.push(s(&shim));
     a.extend(jobs.iter().map(|j| s(&j.1)));
     a.push(format!("@{}", s(&rsp)));
     if t.windows() {
         let def = build.join("game.def");
         fs::write(&def, game_def()).map_err(|e| e.to_string())?;
         a.push(s(&def));
-        a.extend(implibs.iter().map(|p| s(p)));
     }
-    let builtins = cl.builtins();
+    a.extend(archives.iter().map(|p| s(p)));
+    if t.android() {
+        a.push(format!("-L{}", s(dir)));
+        a.extend(ANDROID_LIBC_STUBS.iter().map(|l| format!("-l{}", &l[3..l.len() - 3])));
+    }
+    let builtins = if t.macos() { None } else { cl.builtins() }; // macOS: clang links its own, with libSystem
     a.extend(builtins.iter().cloned());
     a.extend(["-o".into(), s(&dll)]);
     let (code, out, _) = cl.run(&a);
@@ -616,7 +833,7 @@ fn link_game(
         code.unwrap_or(-1),
         t0.elapsed().as_secs_f64(),
         objs.len(),
-        builtins.as_deref().unwrap_or("(none found)")
+        builtins.as_deref().unwrap_or(if t.macos() { "the compiler's" } else { "(none found)" })
     ));
     if code != Some(0) {
         log(tail(&out, 4000).to_string());
@@ -627,21 +844,22 @@ fn link_game(
 
 /// prebuilt/manifest.json of a release, when its runtime was built from these sources: (folder, its files)
 fn prebuilt(repo: &Path, t: Target, log: &mut dyn FnMut(String)) -> Option<(PathBuf, Vec<String>)> {
-    let dir = repo.join(PREBUILT);
+    let dir = prebuilt_dir(repo, t);
+    let name = dir.file_name().unwrap().to_string_lossy().into_owned();
     let m: Value = serde_json::from_slice(&fs::read(dir.join("manifest.json")).ok()?).ok()?;
     let files: Vec<String> = m.get("files")?.as_array()?.iter().filter_map(|v| v.as_str().map(String::from)).collect();
     // only the files the release had: one an older release left behind (an update unpacks over it) builds nothing (#114)
     let listed: Option<Vec<String>> = m.get("source_files").and_then(|v| serde_json::from_value(v.clone()).ok());
     let hash = listed.map_or_else(|| sources_hash(repo), |l| files_hash(repo, &l));
     if m.get("sources").and_then(|v| v.as_str()) != Some(hash.as_str()) {
-        log(format!("{}/ was built from other runtime sources: the runtime is built here", PREBUILT));
+        log(format!("{}/ was built from other runtime sources: the runtime is built here", name));
         return None;
     }
     let missing = (runtime_files(t).iter().map(|f| f.to_string()).filter(|f| !files.contains(f)))
         .chain(files.iter().filter(|f| !dir.join(f).is_file()).cloned())
         .next();
     if let Some(f) = missing {
-        log(format!("{}/ is incomplete (no {}): the runtime is built here", PREBUILT, f));
+        log(format!("{}/ is incomplete (no {}): the runtime is built here", name, f));
         return None;
     }
     Some((dir, files))
@@ -712,33 +930,39 @@ fn install(from: &Path, to: &Path) -> std::io::Result<bool> {
 
 /// an input of the player's link (game_shim_eh.o, the UCRT's import library), not a file of the runtime
 fn link_input(f: &str) -> bool {
-    f.ends_with(".o") || f.ends_with(".a")
+    f.ends_with(".o") || f.ends_with(".a") || ANDROID_LIBC_STUBS.contains(&f)
 }
 
 pub fn run_step(repo: &Path, clang: &str, t: Target, env: &(dyn Fn(&mut Command) + Sync), log: &mut dyn FnMut(String)) -> Result<(), String> {
-    let build = crate::layout::build(repo);
+    let build = t.out_dir(repo);
+    fs::create_dir_all(&build).map_err(|e| e.to_string())?;
     for e in fs::read_dir(build.join("old")).into_iter().flatten().flatten() {
         let _ = fs::remove_file(e.path()); // what make_way moved, once nothing holds it
     }
-    let (shim, implibs) = match prebuilt(repo, t, log) {
+    let dir = match prebuilt(repo, t, log) {
         Some((dir, files)) => {
             for f in files.iter().filter(|f| !link_input(f)) {
                 if install(&dir.join(f), &build.join(f)).map_err(|e| format!("{}: {}", f, e))? {
                     log(format!("{}: the old one is in use (a witch-time-game.exe still running?), moved to old/", f));
                 }
             }
-            log(format!("runtime: prebuilt, {} files from {}/", files.len(), PREBUILT));
-            (dir.join("game_shim_eh.o"), vec![dir.join(UCRT_IMPLIB)])
+            log(format!("runtime: prebuilt, {} files from {}/", files.len(), dir.file_name().unwrap().to_string_lossy()));
+            dir
         }
         None => {
             let gen = crate::layout::gen(repo);
             build_runtime(repo, clang, t, env, &build, &build.join("obj_host"), &gen, log)?;
-            (build.join("game_shim_eh.o"), vec![build.join(UCRT_IMPLIB)])
+            build
         }
     };
-    link_game(repo, clang, t, env, &shim, &implibs, log)?;
+    link_game(repo, clang, t, env, &dir, log)?;
+    let build = t.out_dir(repo);
     let mb = |f: &str| fs::metadata(build.join(f)).map(|m| m.len()).unwrap_or(0) as f64 / (1 << 20) as f64;
-    let host = if t.windows() { "witch-time-game.exe" } else { "libwitchtime.so" };
+    let host = match t {
+        Target::Windows => "witch-time-game.exe",
+        Target::MacOS => "libwitchtime.dylib",
+        Target::Linux | Target::Android => "libwitchtime.so",
+    };
     log(format!(
         "{}: {:.1} MB, {} {:.0} MB (TOOLCHAIN={})",
         s(&build.join(host)),
@@ -770,6 +994,9 @@ pub fn prebuilt_missing(repo: &Path) -> Vec<String> {
             })
             .filter(|d| ![repo.join("build"), repo.join(PREBUILT), sys.clone()].iter().any(|dir| dir.join(d).is_file()))
             .collect();
+    }
+    if cfg!(target_os = "macos") {
+        return vec![]; // no release ships a prebuilt runtime for macOS yet: the link step builds it
     }
     let mut c = Command::new("ldd");
     c.arg(repo.join(PREBUILT).join("libwitchtime.so")).env("LD_LIBRARY_PATH", repo.join("build"));
@@ -820,7 +1047,9 @@ mod tests {
     fn table_flags_unchanged() {
         let win = ["-O1", "-g", "-Wno-everything", "-fno-strict-aliasing", "-mcx16"];
         assert_eq!(table_flags(Target::Windows), win);
-        assert_eq!(table_flags(Target::Linux), [&win[..], &["-fPIC", "-D__declspec(x)="]].concat());
+        let cpu = if cfg!(target_arch = "aarch64") { "-mno-outline-atomics" } else { "-mcx16" }; // Linux: this PC's own processor
+        assert_eq!(table_flags(Target::Linux), [&win[..4], &[cpu, "-fPIC", "-D__declspec(x)="]].concat());
+        assert_eq!(table_flags(Target::MacOS), [&win[..4], &["-fPIC", "-D__declspec(x)="]].concat());
     }
 
     #[test]

@@ -8,13 +8,15 @@
 static float scene_step(float *owed, float due, float even) {
     float o = *owed + due - even, k = even;
     if (o > 90.0f) o = 90.0f;                      /* a window held for minutes must not fast-forward the scene for minutes */
+    if (o < -90.0f) o = -90.0f;
     if (o > even) k += (o - even) / 8.0f; else if (o < -even) k += (o + even) / 8.0f;
+    if (k < 0.03125f) k = 0.03125f;                /* 1/32 of a 30 Hz frame = 1/16 of 60 Hz (960 fps floor) */
     if (k > 2.0f) k = 2.0f;
     *owed = o + even - k;
     return k;
 }
-/* The step of the ride set pieces (flag 16): the spider ride's prompt code (eva142, 0x7100867380) works only when each logic
- * step advances exactly 1.0. Above that a window's end is jumped over and the ride hangs before the parking lot; below it a
+/* The step of the spider ride's scene (eva142 with flag 16; the other rides' scenes take scene_step, #156): its prompt code
+ * (0x7100867380) works only when each logic step advances exactly 1.0. Above that a window's end is jumped over and the ride hangs before the parking lot; below it a
  * model has the ride reach its death cut (one run at 0.9 passed). So the step never changes, and a whole even step owed runs both logic steps of a console frame (*one = 0, even doubled).
  * half: the last frame ran the first kind alone (h_step_kind), so a pair can't start here. Ahead of real time at most one
  * even step is kept: only a frame rate above 60 gets there, and it runs slightly fast rather than slow down. */

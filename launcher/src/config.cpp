@@ -3,17 +3,22 @@
 #include <algorithm>
 #include <cctype>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <vector>
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
 #endif
 
 namespace {
@@ -93,26 +98,97 @@ std::vector<std::string> build_command(const std::string& repo, const std::strin
 	return {};
 }
 
-Paths Paths::find(const char* argv0)
+namespace {
+// What the player had before the data folder is copied in once (an older launcher, or one started without the folder,
+// still reads the old copy): the settings files, and the saves through a folder renamed when whole, so a copy cut short
+// is never taken for theirs. The shader caches (gigabytes, made again where missing) are moved. False: the saves stay
+// where they were for this run
+bool adopt_data(const Paths& p)
 {
+	namespace fs = std::filesystem;
+	std::error_code ec;
+	for (const std::string& d : {p.config, p.logs, p.cache})
+		fs::create_directories(d, ec);
+	for (const char* f : {"graphics.ini", "controllers.ini", "launcher.ini", "mods.ini"})
+		if (!file_exists(p.config + "/" + f) && file_exists(p.repo + "/config/" + f))
+			fs::copy_file(p.repo + "/config/" + f, p.config + "/" + f, ec);
+	std::vector<std::string> caches;
+	for (const auto& e : fs::directory_iterator(p.build + "/cache", ec))
+		if (const std::string n = e.path().filename().string(); n.rfind("vk", 0) == 0 || n == "shaders")
+			caches.push_back(n);
+	for (const std::string& n : caches)
+		if (!file_exists(p.cache + "/" + n))
+			fs::rename(p.build + "/cache/" + n, p.cache + "/" + n, ec);
+	const std::string old = p.build + "/userdata", part = p.userdata + ".part";
+	if (file_exists(p.userdata) || !file_exists(old))
+		return true;
+	fs::remove_all(part, ec);
+	ec.clear();
+	fs::copy(old, part, fs::copy_options::recursive, ec);
+	if (!ec)
+		fs::rename(part, p.userdata, ec);
+	if (!ec)
+		return true;
+	std::fprintf(stderr, "witch-time: the saves in %s could not be copied to %s (%s); they are used where they are\n", old.c_str(), p.userdata.c_str(), ec.message().c_str());
+	fs::remove_all(part, ec);
+	return false;
+}
+} // namespace
+
+Paths Paths::find(int argc, char** argv)
+{
+	const char* argv0 = argv[0];
 	Paths p;
 #ifdef _WIN32
 	std::wstring buf(32768, L'\0');
 	DWORD n = GetModuleFileNameW(nullptr, buf.data(), DWORD(buf.size()));
 	p.self = n > 0 ? narrow(buf.substr(0, n)) : std::string(argv0);
 	std::replace(p.self.begin(), p.self.end(), '\\', '/');    // '/' throughout, which Windows takes too
+#elif defined(__APPLE__)
+	char raw[PATH_MAX], buf[PATH_MAX];
+	uint32_t cap = sizeof raw;
+	p.self = !_NSGetExecutablePath(raw, &cap) && realpath(raw, buf) ? std::string(buf) : std::string(argv0);
 #else
 	char buf[PATH_MAX];
 	ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
 	p.self = n > 0 ? std::string(buf, size_t(n)) : std::string(argv0);
 #endif
 	const char* env = std::getenv("WITCHTIME_REPO");
-	p.repo = env && env[0] ? env : dirname(dirname(p.self));
+	std::string place = p.self;
+#ifdef __APPLE__
+	// in build/Witch Time.app/Contents/MacOS: the bundle stands where the program does
+	if (size_t at = place.rfind(".app/Contents/MacOS/"); at != std::string::npos)
+		place = place.substr(0, at + 4);
+#endif
+	p.repo = env && env[0] ? env : dirname(dirname(place));
 	p.build = p.repo + "/build";
 	p.ui = p.repo + "/launcher/ui";
 	p.config = p.repo + "/config";
 	p.mods = p.repo + "/mods";
 	p.run = p.build + "/run";
+	for (int i = 1; i < argc; i++)
+		if (!std::strcmp(argv[i], "--data") && i + 1 < argc)
+			p.data = argv[++i];
+		else if (!std::strncmp(argv[i], "--data=", 7))
+			p.data = argv[i] + 7;
+	for (const char* v : {"WT_DATA", "RECOMPLAUNCHER_DATA"})    // WT_DATA: the launcher started again after the game keeps it
+		if (const char* e = std::getenv(v); p.data.empty() && e && e[0])
+			p.data = e;
+	p.userdata = p.build + "/userdata";
+	p.logs = p.run;
+	p.cache = p.build + "/cache";
+	if (p.data.empty())
+		return p;
+	std::error_code ec;
+	p.data = std::filesystem::absolute(p.data, ec).string();    // the game runs in build/run
+	std::replace(p.data.begin(), p.data.end(), '\\', '/');
+	p.config = p.data + "/config";
+	p.logs = p.data + "/logs";
+	p.cache = p.data + "/cache";
+	p.userdata = p.data + "/userdata";
+	if (!adopt_data(p))
+		p.userdata = p.build + "/userdata";
+	set_env("WT_DATA", p.data, true);           // the game's settings files (runtime) and the mods step's mods.ini (wtbuild)
 	return p;
 }
 
@@ -164,6 +240,8 @@ bool ini_set(const std::string& file, const std::string& section, const std::str
 		lines.insert(lines.begin() + insert_at, key + " = " + value);
 	}
 	std::string tmp = file + ".tmp";
+	std::error_code ec;
+	std::filesystem::create_directories(std::filesystem::path(file).parent_path(), ec);   // issue 199: a release ships no settings files, and config/ may be gone
 	{
 		std::ofstream f(tmp, std::ios::binary);
 		for (const std::string& l : lines)
@@ -171,8 +249,7 @@ bool ini_set(const std::string& file, const std::string& section, const std::str
 		if (!f)
 			return false;
 	}
-	std::error_code ec;   // std::rename will not replace an existing file on Windows
-	std::filesystem::rename(tmp, file, ec);
+	std::filesystem::rename(tmp, file, ec);   // std::rename will not replace an existing file on Windows
 	return !ec;
 }
 
@@ -186,6 +263,8 @@ SetupState SetupState::read(const std::string& build_dir)
 	ss << f.rdbuf();
 	const std::string text = ss.str();
 	st.dump = json_string(text, "dump");
+	st.update = json_string(text, "update");
+	st.keys = json_string(text, "keys");
 	st.mods_dir = json_string(text, "mods_dir");
 	size_t d = text.find("\"done\"");
 	size_t open = d == std::string::npos ? d : text.find('{', d), close = open == std::string::npos ? open : text.find('}', open);
@@ -250,10 +329,34 @@ std::string run_capture(const std::vector<std::string>& argv, const std::string&
 #endif
 }
 
+static bool mod_bool_on(std::string v)
+{
+	for (size_t i = 1; i < v.size(); i++)
+		if ((v[i] == ';' || v[i] == '#') && (v[i - 1] == ' ' || v[i - 1] == '\t'))
+		{
+			v.resize(i);
+			break;
+		}
+	v = lower(trim(v));
+	return v == "on" || v == "1" || v == "yes" || v == "true" || v == "enabled";
+}
+
 std::vector<ModEntry> list_mods(const Paths& paths, const std::string& mods_dir, std::string& error)
 {
 	std::vector<ModEntry> mods;
 	error.clear();
+	// Built-in runtime mods: read from config/mods.ini at game start (off by default, no rebuild).
+	{
+		ModEntry m;
+		m.key = "training-infinite-hp";
+		m.label = "Training room: infinite enemy HP";
+		m.note = "Enemies in the training room cannot die and refill their health; next start";
+		m.on = mod_bool_on(ini_get(paths.config + "/mods.ini", "mods", m.key, "off"));
+		m.code = false;
+		m.data = false;
+		m.builtin = true;
+		mods.push_back(m);
+	}
 	if (!file_exists(mods_dir))
 		return mods;
 	int code = 0;
@@ -298,4 +401,19 @@ std::vector<ModEntry> list_mods(const Paths& paths, const std::string& mods_dir,
 			error = f[2];
 	}
 	return mods;
+}
+
+std::string find_prod_keys(const Paths& paths, const std::string& hint_path)
+{
+	std::vector<std::string> argv = build_command(paths.repo, "find-keys");
+	if (argv.empty())
+		return "";
+	if (!hint_path.empty())
+	{
+		argv.push_back("--dump");
+		argv.push_back(hint_path);
+	}
+	int code = 0;
+	std::string out = trim(run_capture(argv, paths.repo, &code));
+	return code == 0 && !out.empty() && file_exists(out) ? out : "";
 }

@@ -16,7 +16,7 @@ implemented" stop in 1,500 s of the prologue and 1,100 s of chapter 1 (tessellat
 | lift | 55,277 functions, 5.1 M instructions -> 407 C files, 5 s |
 | compile | all 409 files compile, 0 failures (about 12 min with 15 jobs on a loaded machine; 47 large functions fall back to lower optimisation) |
 | link | `build/game.so` (154 MB) + `build/witch-time-game` (4.4 MB) + `libwt_glslang.so` |
-| check | `tools/lifter-check` (developers; setup skips it): B3's main's 607 words in test_ext's and test_b3's forms against Unicorn, 300 trials each: one failure, `sqrdmulh` by element when both 32-bit lanes are INT32_MIN (`v_ielem` in runtime/rt_ext.h, open); `--synthetic 2000` passes |
+| check | `tools/lifter-check` (developers; setup skips it): B3's main's 607 words in test_ext's and test_b3's forms against Unicorn, 300 trials each, and `--synthetic 2000`: no failure (`sqrdmulh` by element with both 32-bit lanes INT32_MIN overflowed int64 in `v_ielem`, runtime/rt_ext.h, until 2026-11-13) |
 
 Tools: `wtbuild pkz list` (`.pkz` entries; `witch-time-game --pkz-dump` extracts and checks every entry, Kraken
 included, section "RomFS archives"), `wtbuild dat list | extract` (DAT), `wtbuild nvn-procs` (NVN entry points of the
@@ -428,6 +428,18 @@ Same stretch of the ride, about 2,300 draws: replay 30.5 -> 16.3 ms a frame.
 - **Page filter in `buf_ref`** (`cb_pf_*`): 20,000 ranges a frame each walked the live and about 170 kept compute buffers, 16
   ms a frame. A hashed bit per page of those buffers answers 98.6 % of the ranges without a walk. `WT_VK_CBPF=0` off,
   `=2` test: the walks run as well and a miss prints `nvn_vk_cbpf: FAILED`; none in 17 M ranges on the ride and 63.7 M in Shibuya.
+- **Every walk filtered, and the lists sorted (2026-11-16, #156)**: with the rides at frame_rate the chapter 1 heliport
+  fight held 60 of 120 fps, and a later stretch of a hand run 32-43: the render thread, not the GPU (wait 0.1 ms).
+  A profile (`WT_LPROF`) had half of it in walks of the about 600 live and kept compute buffers of a ride, one walk for
+  each vertex stream and indirect draw of the frame (`vrc_cb_touch`, `cb_inside`, `cb_overlap`, `indirect_src`,
+  `gpu_written`): only `buf_ref` asked the filter. Now all of them do (`cb_pf_skip`), the live and the kept list are
+  sorted by address and searched from the first buffer that can reach the range (`cb_live_from`, `cb_kept_from`), and
+  `cb_inside` tries the buffer it found last. Heliport fight, about 2,330 draws, 720p at frame_rate 120, RX 9070 XT,
+  RADV, hidden, alone: replay 15.4 -> 10.4 (filter) -> 8.0 (live list) -> 7.2-8.3 ms (kept list), 60 -> 106-120 fps.
+  `WT_VK_CBPF=2` now also compares the sorted walks with walks of the whole lists and reports a range inside two live
+  buffers: no line in three runs of that fight (one with inputs, 100 s). Not measured: the later stretch of the hand
+  run, a whole ride, other scenes' frame rates, Windows, other GPUs. The profile is flat after it (the stream ring's
+  memcpy 12 %, `draw_prepare` itself 11 %).
 - **ASTC decoded ahead of the first draw** (`nvn_front_tex_prep`, `WT_TEXPREP_THREADS`, default 3): at the draw, decodes
   took 5.5 s of the render thread in 100 s of the ride, while 94 % of those textures had been known for 30 frames or more.
   Now 0.73 s; `tex_ahead` makes the image when the decode is done, in fights too. A job keeps a copy of the bytes it
@@ -516,9 +528,22 @@ A GPU with ASTC never looks at the pack.
 The launcher's Remove, Continue, the chain after a build, and "off stays off" were run for real (a headless KWin, a stub for
 `setup`); so was a `graphics.ini` without the key. The branch for a drive without the room was not.
 
-#46: the mod's 4,442 paths each name an entry of the archive of that name, so "0 replace the game's" is expected: originals live
-in the `.pkz`. With all those paths in place, as unchanged copies of the game's files, the game opened none of them in a Shibuya
-run. That run's picture was broken, smaller parts of the tree were not; seen once, not repeated, not understood.
+#46 and #181 (2026-11-12): the mod's 4,442 paths each name an entry of the archive of that name (`romfs/ba_000/ba/ba0000.dat` =
+entry `ba/ba0000.dat` of `ba_000.pkz`): archives unpacked into folders. The game never opened such files, and its walk of
+`rom:/` at boot (0x7100cbd9c0) copies the name of every file and folder into a fixed pool it shares with the archives'
+entries: 372 blocks of 1 KB, 341 used by the game's own files. With the pool full the walk stopped after `sound_016.pkz` and
+the last 19 archives were never entered: the broken title screen of #46. Mods also replaced whole archives only, so one with
+just the changed entries hid the rest (#181). Now `nnfs.c` serves an archive the mods touch as a view: a table made in memory of
+the game's entries with the mods' put in by name, each source file mapped whole at an offset of its own; reads, the file's size
+and the pause menu's hint lookup go through it. A mod ships a partial `.pkz`, a file in a folder named like its archive, or a
+file at its entry's path (`tools/wtbuild/README.md`, "Data mods"); those single files are not listed to the game, so the pool
+stays as it was. Measured on the dump: 18,732 entry names in 72 archives, none twice; 12 archives have no `None` codec name and
+0 to 56 bytes after their table, which is why the view writes its own table instead of patching the game's.
+Run (Linux, RADV, headless): `Text_000` (394 of 394) and `core_000` (5 of 5, a 35 MB stored file in place of a Kraken one) from
+single files, half of `font_000` from a partial archive, 30 `ui/` files over the PC settings mod's whole `ui_000.pkz`: the
+title screen is the game's; with the partial archive's font textures damaged, its text turns to blocks. `WT_SDK_SELFTEST`
+checks the layers on made-up archives. **Not run**: Windows; a real mod; a level (only the title screen); a file added under a
+new name being asked for by the game (the game boots with some added).
 
 **Left**: no measurement on a Deck; Windows: `wtbuild.exe` cross-built and its tests run under Wine, not on Windows, and the MSVC
 `cargo test` of release.yml has not run. The launcher does not know the GPU, so one with ASTC (most Intel) gets a pack it never
@@ -572,6 +597,16 @@ cutscenes in the game's 60 fps mode.
     on Linux: 60.0 ticks a second at v0.4.5 and `bd2923e`, cutscene_fps 60 and 30, New Game and the reporter's save through
     Chapter Select; at the handover the old scene's end runs first. So `keep_movie_flag` sets the flag again and logs a line.
     Why the reporter's PC lost it is not known, nor that it did: v0.4.5's Media Foundation path could not be run here.
+  - **Replacement movies at 60 fps (#213)**: the movie's frame (player +900, state +16) has two sources in `7100cd7388`.
+    While the scene gave it sounds to follow (state +32 / +36 / +40, flag bit 24) it is the sound's position in ms
+    times a fixed 30.0 / 1000; without them (`ev0011`) it is the picture's time over the frame period (+968) plus 1,
+    and the period is 1 / the track's "frame-rate" (`7100cd6054`). So a 60 fps `ev0011` counted 60 a second and its
+    subtitles and rumble ran at twice the speed (14.0 s of cues after 7.0 s of picture, at cutscene_fps 30 and 60);
+    `ev0000`, `ev0005` and `ev0010` follow a sound and stayed right. The runtime now tells 30 for every `ev*.webm`
+    (the scenes are written for that: header bytes 60 / 30). Pictures are taken by their time, not by the period:
+    measured on 60 fps copies of the four movies, `ev0011` 30.0 counts and 60.0 pictures a second, cues within
+    0.03 s. The period also sets a seek's frame to time conversion, the end-of-stream time and the clock's resync
+    limit; no seek of such a scene was run. Linux, a build of 2026-11-02 with the one line changed.
   - **The two kinds of step (#65, #67, #69)**: the two steps of a console frame are not the same. Bit 27 of the flags is set
     at `7100670d0c` before the first and cleared at `7100670d90` after it. In the first the timeline update `7100bbcb94`
     recomputes its pause bits 5 and 31; only there does a seek start. In the second it latches what was asked for: skip
@@ -595,14 +630,36 @@ cutscenes in the game's 60 fps mode.
     is the game's in every mode (`scene_even`, `scene_step.h`), and a frame that owes a whole even step runs both logic
     steps of a console frame; pairs start only where the turns allow one. Elsewhere late frames keep `scene_step`.
     Flag 16 is not only eva142: 17 sites set it, the Gomorrah and Malphas rides among them. Fixed-step frames of those
-    (not measured) take this step too, so a machine below 30 fps lags there instead of keeping real time.
+    took this step too until 2026-11-16 (#156); now only eva142 does, the others keep real time with `scene_step`.
     Above 30 fps debt from a stall on the ride is paid, not forgiven: an unpressed prompt is 245 steps, 4.08 s at 60 fps, as
     the evaluator slows the event to 0.05, and pairs can at most halve that in real time (a model: 3.85 s after 236 ms, the
     worst of #67's log; 3.08 s after 1 s). Forgiving it would leave the ride behind the sound for good. At cutscene_fps 30 a
     frame already runs both steps, so nothing can pay it and the next plain frame drops it, as on the console.
-  - **Rates**: cutscene_fps = 60 runs the whole ride at 60, the plain frames (`0x00810000`, measured) too. Above 60 the
-    ride is not forced: mode 1 is 2 ticks of frame_rate, 60 fps at 120 and 45 at 90, where pair frames make up the 60 steps
-    a second. A counter named in `fps_counters.txt` would not let the ride run at frame_rate: the steps have to be 1.0.
+  - **Rates** (until 2026-11-16; "Rides at the game's frame rate" below replaces this): cutscene_fps = 60 ran the whole
+    ride at 60, the plain frames (`0x00810000`, measured) too. Above 60 the ride was not forced: mode 1 is 2 ticks of
+    frame_rate, 60 fps at 120 and 45 at 90, where pair frames make up the 60 steps a second.
+  - **Rides at the game's frame rate (2026-11-16, #156)**: a ride set piece is gameplay, and players saw its 30 (the
+    default), or 45 at frame_rate 90, as a drop. Flag 16 now runs at frame_rate whatever cutscene_fps says
+    (`h_fps_mode_set`): its plain frames have the measured step and need nothing more; its fixed-step scenes (`0x5081xxxx`:
+    eva103, eva104, eva108 on the chapter 1 Gomorrah ride) take `scene_step` as any cutscene does, so they keep real time
+    below the frame rate too. The one exception is eva142, the spider ride's prompt scene, found by its number in the
+    scene slots (`scene_playing`: slot +56 the scene, +8 its header, +4 the number of `ev%04x`): its steps stay exactly
+    1.0, 60 a second, so above 60 fps it alone keeps mode 1 (60 fps at 120, 45 at 90 with pairs) while the ride around it
+    runs at frame_rate. **Timers**: the rides never ran above 60 before, so a census at 60 and 120 of six ride phases
+    (debug `phase` from the title: p100_GomoraSlider1, p100_GomoraWaterSkiing, p140_Heli1, p140_3JumpEvent,
+    p380_MalphasRide_ChasePart, p460_Gomo_Ride_Battle; forward held and the attack keys in turn, 100 s each) gave 96
+    frame-locked sites the first fight census (2026-10-27) had not; 14 plain countdowns of a constant a frame are
+    listed in `fps_counters.txt` (two on the ridden demon, its drain of 0.2 a frame while a button holds, three timers in
+    seconds, a countdown of 400 steps); a census of the patched build at 120 has each add half as much a visit (ratio
+    1.92-2.00 where the run held 120). The others are counts, ring indices, fades and adds that take the step already,
+    two countdowns the check did not confirm, and about 60 sites not read (the list's last comments). **Measured** (RX 9070 XT, RADV, 720p, hidden and muted, p100_GomoraSlider1 with the same
+    keys at 60 and at 120): eva104 lasts 10.02 / 10.03 s, eva108 starts 51.73 / 51.69 s after it, its flag 10 comes
+    12.72 / 12.69 s later and eva10f 7.75 / 7.64 s after that; the spider's distance counter moves 75.4 / 75.6 m a
+    second. At 120 the heliport fight runs at 59-67 fps (2,250-2,450 draws: the render thread's CPU work, the 16 ms of
+    the 2026-11-09 runs) and the rest of the ride at 120. eva142 is found (`p140_3JumpEvent`: all its frames exact, 60 a
+    second at 120) and ends back in the ride. **Not done**: a ride played by hand at any rate, frame_rate 90, the spider
+    ride's prompts pressed on purpose (the keys were blind: one run at 120 died once and passed the second time, the run
+    at 60 passed), a jumped-to phase with its world loaded (p140 draws white: the spider runs in a void), Windows.
   - **Measured** (the bot through the crane event, 24.5 s, a build with test logging): 60 three times, cutscene_fps 30,
     frame_rate 120 and 90, 50 fps twice, 41 and 25 fps, a 300 ms and a 1 s stall, a pause and resume four times. All end on
     ProgressAct at cut 6 frame 294, no cut 7, and the steps take turns with no break. Every step with flag 16 is 1.0 but
@@ -692,6 +749,22 @@ halved in 2:1 steps first).
   stays aligned. `WT_VK_CLOUD_SCALE=<cap>` limits their scale for a weak GPU (default: the full scale; 4K A/B at equal
   load, 1.0 against 2.4: 78-81 % against 75-77 % of frames at 60). Their fragment stage was the cost: 30x cheaper since
   issue 107 ("The clouds of erasure and the dispatcher").
+- **Issue 207, the clouds up close** (2026-11-14). Two things. (1) Dark slivers all over the cloud at any scale: the
+  evaluation stages of its tessellated draws (#5324, #5352) take their noise coordinates through SHFL from "the first
+  lane of the group" (on Maxwell a vertex is a group of its own), which ran as a subgroup shuffle between other
+  vertices, so the patches were displaced apart. Tessellation stages now translate as one lane on every GPU
+  (`vk_lone_lane`, the path made for Metal). (2) Blocks around the player standing before a cloud: the cut-out is made in
+  the cloud pass, 2.8 scene pixels a texel. At a scale of 1.0 or more (not at exactly 1.0, where nothing is scaled) the
+  520x360 class is now drawn in the scene's pixels (`rs_extra_scale`, 1440 / 520 times the scale; 7.7 times the pixels of
+  the pass, 604 MB of scaled images against 403 MB at 1.6). Tested on RADV at 1.6 as patches on the v0.9.3 tree; not on
+  NVIDIA, Windows, Metal, or with FSR.
+- **Issue 259, the cloud sea of Chapter 6's boss at a scale** (2026-11-19). That fight (`p2c0_Boss_battle_game`, Verse 11)
+  draws its clouds into 800x420 targets, not 520x360: not in `rs_extra_class`, so never scaled. The sky's draws (fs #2607,
+  #2623, #5757, #6141, #5577) read the 800x420x3 array at gl_FragCoord / the scene's size and also sample a small texture
+  (a 32x32 cube, 16x16, 4x4), so the dither's own-pixels rule (`g_fs_small` without `g_fs_screen`) gave them the image's
+  pixels: the clouds were magnified by the scale and cut off at 1 / scale of the picture, streaks beyond. A colour array
+  the game has drawn into (`VTex.drawn`) now counts as a screen image in that rule. Reproduced and checked on RADV at 1.2
+  and 1.6; the 800x420 pass itself still draws at the game's size at any scale (the console's sharpness).
 - **Measurements later on 2026-10-25 were taken with other programs loading the machine** (a game in Java at about two
   cores and the GPU, two long-running emulator processes): 4K runs then gave 75-81 % of frames at 60 whatever the setting
   (the 96 % above was an idle machine). Only A/B runs interleaved under the same load are compared.
@@ -767,6 +840,31 @@ stored. At 0.8, every fifth one: a fixed grid of zeros (the image's clear), so 6
 - **Not shown**: the reporter's squares on shadows and water (RX 560, RADV) did not come up here; a fight gives no same-pose
   pair. Not run on Windows.
 
+## Mist and fog walls at a scale (issue 126, 2026-11-12)
+
+Blocky dots and steps in the fog walls and the mist at 2160p, much less at 900p. Two things, both the game's own look drawn
+in the game's pixels while the rest of the picture is finer:
+- **The fog wall's dither.** Its fragment stages (fs6354, fs6384) fade through the 64 x 64 pattern,
+  `texelFetch(t14, uint(gl_FragCoord) & 63)`, and also read the mist's layers (520x360x3, a scaled image), so the own-pixels
+  rule of `resolve_sampler` left them at the game's pixels: dots of one game pixel on a grid of two, 2.8 and 5.6 pixels of a
+  2160p picture at the lower dynamic size (period measured: 5.626). **Fix** (`mx_translate.c`, the scaled translation's
+  `mx_tf`): a fetch from an image of the game's own size, a power of two, at exactly the game's pixel position masked by that
+  size takes the image's pixel. The scaled fragment stages are another text: key `rs3`, marker `_s4_`, so a PC at a scale or
+  another aspect ratio prepares once more (165 s here, 14 workers); 1.0 keeps its cache.
+- **The mist's cut-out.** Its patches (fs3856, fs3857, fs5332 ...) multiply their alpha by a fade against the minimum of
+  fs5548's half-size depth, kept at the game's size: steps of 2 game pixels. **Fix** (`g_rs_fine_*`, `nvn_vk_draw.c`): in a
+  pass of the 520x360 class those reads get fs5548's colour target (the same linear depth for every pixel of the scaled scene)
+  through a sampler that returns the minimum of its 2x2 texels; a plain linear read lets the depth of a dithered object
+  through as a grid. Needs samplerFilterMinmax and the format's support, else the game's image. `WT_VK_MISTDEPTH=0` off,
+  `=alt` on in odd frames.
+- **Measured** (Linux, RX 9070 XT, 2.4, the Shibuya fight by `WT_PRESS=Z,30,3`): the mist layer of two consecutive frames
+  (`WT_VK_MISTDEPTH=alt`, `WT_VK_DUMPTEX`), off and on: the cut-out's steps are gone; the fog wall's fade in the same fight
+  frame before and after: a stipple of the picture's pixels. 0 Vulkan call failures; under validation only the 10
+  unused-output warnings. 1.0: no preparation, neither path runs.
+- **Not done**: the Chapter 1 wave of the report was not reached; no Windows, NVIDIA or Intel run; FSR and other aspect
+  ratios not run with it. fs5548 still takes 2x2 texels of the scaled depth for each kept texel (the light tiles and the fog
+  march read that). A scene copy of a third by a half (453x384) stays at the game's size.
+
 ## Level of detail (2026-10-25)
 
 - **`texture_lod_bias`** (graphics.ini; `WT_TEXTURE_LOD_BIAS`; -3 .. 3, default 0 = the game's own): added to the mip
@@ -782,11 +880,22 @@ stored. At 0.8, every fifth one: a fixed grid of zeros (the image's clear), so 6
   19.8, GPU 3.57 -> 3.77 ms a frame; scale 1.0: 16.97 -> 16.91 ms, GPU 1.37 -> 1.50. Some runs of either setting have slow
   stretches (a first run read 25.7 ms, a repeat did not): compare per-frame data over repeats, never one run. One or two
   levels finer than the game gave 1.55 / 1.90 million indices and no frame time worth trading for; no weak GPU was tried.
+  Highest also keeps the white puff under the flower groups drawn (issue 223, found by ekius42): it is its own model,
+  `It0003_ground` (object `0xeef00`), hidden below a screen size of 0.05, the default `710082064c` stores when the object
+  is set up; `lod_cut` (game_shim_eh.c) stores 1e-6 for that object instead. Objects already set up keep their cutoff
+  when the setting changes mid-game. Not seen in the game yet.
 - **`film_grain`** (graphics.ini, PC settings and the Options screen; on | off; issue 86). The grain is `m_GrainIntensity`,
   struct offset 0x1fc, `c4[13]` in the four `filtershadertonemap*` stages (the "No Film Grain" mod clears that field's
   registration, in the two tables of `0x7102632810` and `0x71026329d0`); stages are told by a hash of their code because
   12.9898 is also in glass, fog and sky. The game sets it per scene: 0 in Chapter 2 gameplay, 0.078-0.2 on frames 575-1248,
   0.5 on the opening book (2218-2423 of the test route). There the noise floor is 0.633 with grain, 0.180 without.
+- **Texture filtering fixed, every setting on the Options tab** (2026-11-10): anisotropic filtering is 16 and the mip bias -1
+  for everyone (`gfx_options.c`; `profile = low` keeps the game's own, `WT_TEXTURE_LOD_BIAS` still wins); the two keys are
+  read and ignored, and their rows are gone from the panel, the Options screen and the launcher. The Options screen's
+  "PC Settings" tab (`docs/RE_NOTES.md` section 8, "The fifth tab") has every row of the panel but Controls: window size,
+  FSR 3.1, picture fit, button prompts, Swap Confirm and face buttons are new there, and Internal Resolution has all 11
+  sizes. Texts: `text_strings.rs`, with shorter second spellings where a language's file lacks letters (Xbox is "MS" in
+  the Chinese and Korean files, which have no X). Checked on Linux in English only; the launcher was not rebuilt.
 - **Options screen rows** (`runtime/options_row.c`, rows 34 and 35): Model Detail (Default / Highest) and Film Grain (ON /
   OFF, the game's own words), after Texture Detail; their text in `tools/wtbuild/src/text_strings.rs`.
   "Highest" is spelled with each file's glyphs: Highest (en, ja, ko), Maximal, Maximum, Massimo, Максимум, Ultra (es, zh-Hans,
@@ -857,9 +966,17 @@ pipelines, 0.5 s once, then the SPIR-V cache), and a host of our own (`runtime/n
 - **Not done**: Bayonetta's whipping hair and fast limbs smear a little (camera vectors only; per-object vectors would need the
   game's velocity vertex stage, `modelshadervelocitymap.vso`, drawn again, or a previous-position output in the translator).
   Each change of the game's dynamic-resolution level (8 sets, 1600x896 .. 640x360;
-  10 in 3.5 minutes of the route, mostly around the cutscene) makes the resources again and resets the history; making every
-  report of a frame carry one timestamp did not stop them (the game seems to measure from frame to frame), so it was taken
-  out. Upscaling: the next section. Not run on the Deck, Android or Intel.
+  10 in 3.5 minutes of the route, mostly around the cutscene) makes the scene-size images again and resets the history; making
+  every report of a frame carry one timestamp did not stop them (the level is not timed: `0x71006d3bb4` picks the set from
+  numbers the scene sets), so it was taken out. The game is now held at its top level for every player (`h_res_select`,
+  `game_shim_eh.c`; `WT_RES_HOLD=0` gives the game's own levels, TEST): DLAA fails on a scene smaller than its output
+  (NGX 0xbad00005, issue 245), and a level change resets the upscaler's history. Since issue 245 the upscaler's output keeps the largest size seen (while the picture's scale and shape stay), so
+  the output-size images, DLSS's feature and FSR 4's context survive a level: below the top level the upscaler writes the top
+  level's size and one linear blit (`FI_LVL`) reduces the finished picture to the level's, which is what the bloom and the
+  tonemap read, at the size they always had. Before, an RTX 3070 with DLAA had a long frame at each of 344 levels in 28
+  minutes. `WT_FSR_FIXOUT=0`: the output follows the level, as before; `=125` (TEST): an output of 125 % of the level's;
+  `=1125` (TEST): that in every other 120 frames. Run on RADV only (FSR 3.1 native and quality, validation clean, one real
+  level change and the test switch); the DLSS and FSR 4 side is not run. Upscaling: the next section. Not run on the Deck, Android or Intel.
 - **NVIDIA (issue 140, 2026-11-05)**: on an RTX 4090 (Windows, driver 621.14, Quality at 2.4, a fresh save's title screen)
   v0.8.0 lost the device (`vkQueueSubmit`: VK_ERROR_DEVICE_LOST, exit code 5) after about 1100 FSR frames, with no hang
   first. Not reproduced on the RX 9070 XT (RADV; core, sync and GPU-assisted validation clean over 18,000 FSR frames). The
@@ -868,10 +985,11 @@ pipelines, 0.5 s once, then the SPIR-V cache), and a host of our own (`runtime/n
   as written. They are now plain sampler bindings pushed with every pass. Also: AMD's `ComputeMinimumDifference` read
   `fSamples[5]` of a 5-element array (clamped, no result changes); a lost device prints the driver's `VK_EXT_device_fault`
   report (`nvn_vk_fault:`), and `WT_VK_CHECKPOINTS=1` names FSR's pass. Not confirmed on NVIDIA yet.
-- **FSR 4 and frame generation**: FSR 4.1.2 on Vulkan exists only as the SDK 2.4.0 signed Windows DLLs (2026-10-28; RX 6000
-  and newer); Adrenalin does not upgrade a Vulkan FSR 3.1, and the GPL code in runtime/ (ssbu-recomp, suyu) rules out shipping
-  them: at most a DLL the player adds. AMD's frame-generation swapchain wants four queues and its own present thread, against
-  display.c's pacing (issue 119 waits on this).
+- **FSR 4 and frame generation**: FSR 4 runs with the player's own DLLs, see "FSR 4 with the player's DLLs" below. FSR 4.1.2
+  on Vulkan exists only as the SDK 2.4.0 signed Windows DLLs (2026-10-28; RX 6000 and newer); Adrenalin does not upgrade a
+  Vulkan FSR 3.1, and the GPL code in runtime/ (ssbu-recomp, suyu) rules out shipping them. AMD's frame-generation swapchain
+  wants four queues and its own present thread, against display.c's pacing: frame generation uses AMD's context without
+  it, see "Frame generation with the player's DLLs" below.
 
 ## FSR 3.1 quality modes (issue 118, step 3; 2026-11-03; experimental)
 
@@ -921,6 +1039,189 @@ resolution. `fsr3` stays native AA.
   that fails at the first run applies the scales again (`rs_apply`; tried once with a forced failure: 30 images made again
   in 2.2 ms, the picture at its full size). Not run on Windows, the Deck, Android, NVIDIA
   or Intel.
+
+
+## DLSS / DLAA with the player's DLL (2026-11-12; issue 190; NOT RUN on an NVIDIA GPU yet)
+
+`upscaler = dlaa | dlss_quality | dlss_balanced | dlss_performance | dlss_ultra_performance` (graphics.ini, the PC settings
+row "FSR 3.1 / DLSS / FSR 4"; `WT_UPSCALER` wins). `runtime/nvn_vk_dlss.c`.
+
+- **Nothing of NVIDIA's is here or in a release**: no SDK header, no SDK library, no DLL. The player copies `nvngx_dlss.dll`
+  from a game that has DLSS to the folder of `witch-time.exe` (or beside `witch-time-game.exe`). The calls go to the NGX
+  runtime the NVIDIA driver installs (`_nvngx.dll` / `nvngx.dll` in System32, else the folder named by the registry value
+  `HKLM\System\CurrentControlSet\Services\nvlddmkm\NGXCore\NGXPath`), by its exported names
+  (`NVSDK_NGX_VULKAN_Init_ProjectID`, `GetCapabilityParameters`, `AllocateParameters`, `CreateFeature1`, `EvaluateFeature`,
+  `ReleaseFeature`, `Shutdown1`), with declarations of our own. The parameter object is a C++ interface: its functions are
+  called through the table in MSVC's order (each overload set reversed: `Set(void *)` is slot 0, `Set(int)` 3,
+  `Set(unsigned)` 4, `Set(float)` 6, `Get(int *)` 11).
+- **It takes FSR's place inside `fsr_run`**: the same scales as the FSR mode of the same rank (`fsr_ratio`), the same jitter,
+  motion vectors (`FI_MV`, camera and objects), dither phases and output image (`FI_OUT`). Only FSR's seven passes after the
+  motion vectors are left out. So where DLSS cannot run (not an NVIDIA GPU, no DLL, an old driver, a call that fails) FSR
+  3.1 runs in the same frame and the log says why, once (`nvn_vk_dlss: DLSS is off, FSR 3.1 takes its place: ...`).
+- **The device** gets `VK_NVX_binary_import` and `VK_NVX_image_view_handle` only on an NVIDIA GPU with the DLL in place, so
+  nobody else's device changes. Putting the DLL there needs a restart.
+- **Inputs**: HDR colour, depth 0 near, vectors at the scene's size without jitter in UV (scale = the scene's size), DLSS's
+  own exposure, no sharpening. One feature per output size and mode, made for the largest scene size seen; a smaller scene
+  goes in as the render subrect (issue 245). A replaced one is released four frames later.
+- **Not known**: whether any of it works. Written on an AMD machine, compiled for Windows only against Wine's headers. The
+  jitter's and the vectors' signs are FSR's (`WT_DLSS_JSIGN` bits 0 / 1 and `WT_DLSS_MVSIGN=1` flip them for a test build);
+  the output in the scene's R11G11B10 format may be refused; whether DLAA takes a scene smaller than its output (a lower
+  level of the game under a held output) is not known.
+  Windows and Proton only; the in-game Options tab and the launcher do not list the values yet (they show "Custom").
+
+## FSR 4 with the player's DLLs (2026-11-16; NOT RUN yet)
+
+`upscaler = fsr4 | fsr4_quality | fsr4_balanced | fsr4_performance | fsr4_ultra_performance` (graphics.ini, the PC settings
+row "FSR 3.1 / DLSS / FSR 4"; `WT_UPSCALER` wins). `runtime/nvn_vk_fsr4.c`, built like DLSS above.
+
+- **Which DLLs**: `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll` of AMD's FSR SDK 2.4.0 or newer
+  (`Kits/FidelityFX/signedbin` of the SDK on GitHub, or a Vulkan game that has FSR 4), both in the folder of
+  `witch-time.exe` (or beside `witch-time-game.exe`). **Not `amdxcffx64.dll`**: that is the driver's DirectX 12 library
+  ("DX12 AMD Driver Based FidelityFX Library", it takes D3D12 devices and resources), which a Vulkan renderer cannot call.
+- **Nothing of AMD's binaries is here or in a release**: the DLLs' licence is binary-only, this program is GPL. The interface
+  is AMD's own MIT headers, copied unchanged to `runtime/third_party/ffx_api` (`ffx_api.h`, `ffx_api_types.h`,
+  `vk/ffx_api_vk.h`, `ffx_upscale.h`; SDK v2.4.0, commit `7539ae8`).
+- **It takes FSR 3.1's place inside `fsr_run`**, as DLSS does: modes 11 .. 15 draw at the scale of the FSR 3.1 mode of the
+  same rank (`fsr_ratio`), with the same jitter, motion vectors (`FI_MV`), dither phases and output image (`FI_OUT`). Where
+  FSR 4 cannot run (not an AMD GPU, no DLLs, an old driver, a call that fails) FSR 3.1 runs in the same frame and the log
+  says why, once (`nvn_vk_fsr4: FSR 4 is off, FSR 3.1 takes its place: ...`).
+- **Whether FSR 4 can run is AMD's answer**: the version list is asked for this device (`ffxQueryDescGetVersions`), and the
+  first version named 4.x is the one the context is made with (`ffxOverrideVersion`). AMD: Radeon RX 6000 or newer and
+  Adrenalin 26.10.1 or newer. The log prints every version offered.
+- **The device** gets `VK_KHR_cooperative_matrix`, `VK_EXT_shader_float8` and `VK_KHR_compute_shader_derivatives` (those
+  the driver has) only on an AMD GPU with the loader DLL in place, so nobody else's device changes: AMD's sample turns them
+  on for the FSR 4 models, and AMD's backend reads what the GPU can do, not what the device has on. The 1.1 - 1.3 features
+  it also uses (16-bit floats, 8-bit integers, integer dot product, subgroup size control) are already on. Putting the DLLs
+  there needs a restart.
+- **One context for every size**: made with `FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION` for the largest sizes seen, so the game's
+  resolution levels and a change of mode make no new one. A larger size or a change between HDR and SDR colour does; the
+  replaced one is destroyed four frames later.
+- **Inputs**: HDR colour, depth 0 near (D24S8 goes as AMD's helper sends it: R32_UINT with the depth and stencil usages),
+  vectors at the scene's size without jitter in UV (scale = the scene's size), AMD's own exposure, no sharpening, the
+  camera's near, far and angle back from FSR 3.1's constants.
+- **Not known**: whether any of it works. Written on Linux, where AMD ships no FSR 4; the Windows block is compiled only
+  against Wine's headers with a stub harness. Open: whether the signed DLL takes the scene's R11G11B10 output, whether its
+  dispatch leaves our images in the layouts it found them in, the jitter's and vectors' signs (FSR 3.1's, which AMD's own
+  port shares), and the cost of making the context (a stop at the first frame). The in-game Options tab does not
+  list the values (it shows "Custom"), as with DLSS.
+
+## Sharpness, the row "Upscaling", the launcher's fourth section (2026-11-16; issue 119; the pass NOT RUN in the game yet)
+
+- **`sharpness = 0 .. 100`** (graphics.ini; the PC settings row "Sharpness" and the launcher: Off, 20 .. 100 %;
+  `WT_SHARPNESS` wins; 0 by default; applies while the game runs). A compute pass of our own after the upscaler, FSR 3.1,
+  DLSS or FSR 4 alike (`fsr_run` in `runtime/nvn_vk_fsr.c`, pass `P_SHARP`, `FI_OUT` to `FI_SHARP`): AMD's RCAS filter
+  (FSR 1, MIT) without its noise term, on the HDR colour brought into 0 .. 1 by c / (1 + max(c)). The lobe's scale is
+  FSR 2's, 2^(2s - 2). AMD's limiter lets a result reach 1.0, which is infinitely bright on the way back, so the peak here
+  is about twice the brightest of the five texels. It needs an upscaler mode, as the pass lives in `fsr_run`; the bloom
+  reads the sharpened picture too. One more image of the output's size while an upscaler is on.
+- **Checked**: the GLSL through glslangValidator; the formula on 300,000 random crosses in Python (finite, between 0 and
+  the peak, a flat area unchanged); `nvn_vk.c` compiles on Linux; `tests/pcmenu_selftest.c`. **Not run in the game**: no
+  picture of it exists yet, and the validation layer has not seen the pass.
+- **The row is "Upscaling"** in the PC panel and the launcher (it was "FSR 3.1 / DLSS / FSR 4" and "FSR 3.1"), and its
+  FSR 3.1 values carry their name ("FSR 3 Quality"), as DLSS's and FSR 4's did.
+- **The launcher** lists all 16 upscaler values (it showed `fsr4_balanced` as written in the file), and its settings have
+  a fourth section, "Upscaling" (the upscaler, sharpness, the three frame generation rows): Graphics had 13 rows and the
+  converted textures' row where 10 fit, so the last ones were under the window's edge and out of the mouse's reach.
+
+## Frame generation with the player's DLLs (2026-11-16; issue 119; generators NOT RUN yet)
+
+`frame_generation = off | on` and `frame_generator = fsr | dlss` (graphics.ini; the PC settings rows "Frame generation"
+and "Frame generation: type", also in the launcher; `WT_FRAMEGEN = off | on | fsr | dlss | test` wins). Off keeps the
+generator chosen. `runtime/nvn_vk_fg.c`; the present path is `vk_present2` in `runtime/nvn_vk_draw.c`.
+
+- **What the window gets**: when the game finishes frame N, the picture between N-1 and N is presented where N was until
+  now (at its tick), and N itself half a game frame later. `vk_present2` runs its swapchain part twice (the crop, the
+  bars, the overlay, the PC menu and the HDR pass on both pictures); the real frame is kept in `g_pend[1]` and a timer
+  thread (`fg_timer`) posts its present to the render thread (`nvn_vk_fg_flush_job`). The game's clock and tick do not
+  change. The real frame is on screen half a frame later than without it.
+- **It needs an upscaler mode** (any but off): the motion vectors, the jitter and the camera are `fsr_run`'s
+  (`fg_scene`). A frame without a scene (menus, movies) is presented as before, with no generated picture.
+- **It needs a display that takes two presents a game frame**: with a present mode that waits for the display (FIFO: AMD's
+  Windows driver has no mailbox) and a measured refresh rate under twice the game's rate, nothing is generated and the
+  log says so once (`nvn_vk_fg: no generated picture: ...`), as two presents would halve the game's speed there.
+- **fsr**: the player's `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_framegeneration_vk.dll` (AMD FSR SDK 2.4.0)
+  beside `witch-time.exe`, through AMD's MIT headers (`runtime/third_party/ffx_api`, now with
+  `framegeneration/include`). Only AMD's frame generation CONTEXT is used: configured each frame without a swapchain or
+  callbacks, its prepare pass in `fsr_run` (depth, vectors, camera), its generation pass at the present into an image of
+  ours. NOT AMD's frame-generation swapchain (four queues, a present thread of its own). Which version runs (3.1.6 on
+  any GPU, or the 4.0 model on RX 9000) is the DLL's choice; the log prints it.
+- **dlss**: the player's `nvngx_dlss.dll` and `nvngx_dlssg.dll`, through the driver's NGX runtime as DLSS above (feature
+  11, the same parameter object). **A guess**: NVIDIA publishes this feature's interface only inside Streamline's closed
+  plugin. The parameter names (`DLSSG.Backbuffer`, `DLSSG.Depth`, `DLSSG.MVecs`, `DLSSG.OutputInterpolated`,
+  `DLSSG.CameraViewToClip`, `DLSSG.MvecScaleX` ...) are those the open project dlssg-to-fsr3 (GPL-3.0, Nukem9) reads in
+  the place of NVIDIA's DLL; what else the real DLL wants (Reflex, more camera data) is not known. Any failed call
+  turns it off with a log line; a fault inside NGX cannot be caught.
+- **test** (`WT_FRAMEGEN=test`): the real frame is copied and shown twice, on every frame: nothing new to see, but the
+  two presents, the kept frame and the timer run. This is the only mode run so far (Linux, RADV).
+- **The picture without the HUD** (`fg_draw`; `frame_generation_hud = on | off`, the row "Frame generation: HUD",
+  `WT_FG_HUD`): in a frame with a scene the game's first draw into the window texture is its last post pass (FXAA from
+  the tone map's target, fragment stage with one sampler), and the HUD's draws follow into the same texture. Before the
+  second draw the window texture is copied to an image of ours, which both generators take next to the finished frame
+  (AMD: `HUDLessColor`; NVIDIA: `DLSSG.HUDLess`): they generate from it and put the real frame's HUD on top, so the HUD
+  neither moves nor smears. A scene frame without a second draw gives the finished frame as its own. Seen on Linux in
+  the training room with `WT_FG_HUDSHOT=<frame>` (a test: the frame and the copy as two BMP files): the frame had a
+  full-screen help page over it, the copy only the scene. Off: the generators get the finished frame only.
+- **Not done**: the generators see the 8-bit picture also with HDR on; the frame-pacing statistics count the generated
+  picture as the frame; the in-game Options tab does not list the three rows (the launcher and the PC panel do).
+
+## Object motion vectors (2026-11-11; with FSR, experimental)
+
+FSR gets the camera's motion only (above). For things that move on their own, the plan: the vertex stage also gives last
+frame's position (step 1), the host keeps last frame's object constants (step 2), and a pass of our own draws the moving
+objects again into FSR's motion-vector image with a depth test for equality (step 3). `WT_FSR_MV=0` turns the pass off.
+- **What the game has** (the prologue's cutscene, 176-217 pre-pass draws, 19 vertex programs; four read as GLSL): position =
+  projection (c3[16..31]) x view (c3[0..11]) x a matrix of constant buffer 14, which is the object's palette of 3 x 4 bone
+  matrices (0x30 each, up to four weights a vertex: skinning is in the vertex stage) or, for the instanced stages, one 0x40-byte
+  record an instance. It holds this frame only: there is no previous transform anywhere, so `modelshadervelocitymap.vso` drawn
+  again would need ours too. Each object owns a ring of 3 slots (some 6) for it, its address changes every frame, and the draw
+  order changes between frames.
+- **Step 1** (`runtime/mx_translate.c`, `MxIn.prev_cbufs` / `prev_base`; `tests/mx_prev_test.c`): the chosen constant buffers
+  get a second block `mxpN[]`; the stage's code runs first on those, its `gl_Position` kept in the output `mx_prev`
+  (`MxOut.prev_loc`), then as always. A stage that reads none of them or stores gets the text as before. 400 of the game's
+  vertex stages translated that way compiled with glslang; with the option off the text is byte-identical.
+- **Step 2** (`runtime/mv_match.h`, `fsr_mv_draw` / `fsr_mv_last` in `runtime/nvn_vk_fsr.c`, `h_palette_upload` in
+  `runtime/game_shim_eh.c`; `tests/mv_match_test.c`): while FSR runs, buffer 14 of every pre-pass draw is kept for one frame
+  (100-200 KB) by its address, and the camera's c3 of the last frame (`F.c3_prev`). **The game says which slot was last
+  frame's**: `f_7100d17d44` (object x0, buffer table x1, mesh part x2; one caller, `f_7100d03668`, on three job threads)
+  writes a part's palette into slot `buffer[+0x30] + buffer[+0x38] * index` of the buffer `*(x1 + [object + 0x88] * 0x18)`.
+  That entry is one of two buffers in turn, each with its own index (+0x68, going 0, 1, 2 with each write), so a palette goes
+  through six slots and the phases differ from part to part. The override notes each write by (object, part) and exports
+  the pair (this slot, the slot of the write before) in `game_mv_pairs`; the runtime looks the pair up at the draw and
+  takes last frame's bytes of that slot. A block with no pair is looked for at its own address (a slot not written again).
+  TEST log `WT_FSR_MVLOG=1`.
+- **Measured** (Linux, RX 9070 XT, 300 s from New Game with `WT_SKIP_MOVIES=1`: title, the prologue's cutscenes and its
+  fight; 49 logged frames, 4,318 blocks): 3,827 have last frame's bytes (88.6 %; 3,497 of them changed), 454 have no pair
+  and 37 a pair whose slot was not drawn last frame. The ones without: the instanced stages' records (0x2000 blocks, copied
+  by `f_710080c698`, not hooked: they keep the camera's motion) and objects in their first frame. Validation layer: only the
+  known warning; `wtbuild smoke` and the lifter's golden (blessed: one more override) pass.
+- **Tried first, dropped**: pairing a block with last frame's nearest block of its size. Over 4,061 blocks 21 % were paired
+  at a squared distance over 100, which is no small motion, and it cost 0.26 ms a frame on the render thread.
+- **Fights** (the prologue's, frames 6000-8100 of that run): no pre-pass draw takes a vertex stream from a compute buffer
+  and no pre-pass vertex stage reads a storage buffer (0 of 10,020 logged draws). The dispatches of a fight (about 6 a frame)
+  feed one or two draws a frame outside the pre-pass (particles). So step 1's vertex variant is enough for what has depth.
+- **Step 3, the velocity pass** (`fsr_mv_prepare` / `_record` / `_commit` / `_pass` in `runtime/nvn_vk_fsr.c`, called from
+  `draw_prepare` and the two direct draw commands): a pre-pass draw whose palette has last frame's bytes and changed is noted
+  with what the command buffer holds for it (vertex input, buffers in the stream ring or kept vertex buffers, viewport,
+  culling, depth bias) and drawn again in `fsr_run`, after the camera's compute pass, into FI_MV: the stage's step-1 variant
+  with last frame's c14 and c3 at bindings 54 and 43, a fragment stage of ours (previous and current NDC without their
+  jitters, as the compute pass), depth test EQUAL on the scene's depth, no depth write. The game's draws and pipelines are
+  untouched. A stage's pipeline is made by a thread of its own at the stage's first draw (40 ms each on a cold cache, 0.3-6
+  warm); until then its draws keep the camera's vector. Not drawn: instanced and tessellated draws, vertex stages with a
+  texture or storage buffer, draws fed by compute, indirect draws, an object in its first frame, the draws noted before a
+  wrap of the stream ring.
+- **Checked** (Linux, RX 9070 XT, RADV; raw FI_MV of a frame before and after the pass, `WT_FSR_MVDUMP=<frame>`):
+  with `WT_FSR_MV_ALL=1` (TEST: unmoved objects drawn too) in a cutscene with a moving camera (vectors 0.53 px median, 4.6
+  max) the pass covered 93.3 % of the picture and 86.2 % of those pixels came out within 0.02 px of the camera's vector
+  (median difference 0.001 px): the depth test passes on whole objects, and the conventions, both jitters and last frame's
+  camera agree with the compute pass. In the prologue's fight the pass wrote 8.6 % of the picture (the character, her hair
+  and ribbons, the gun: 12 px median, 130 max, against 0.09 px of camera motion), in a cutscene 22 %. Validation layer:
+  only the known warning, also in a quality mode; shutdown clean.
+- **Cost** (resolution_scale 2.4, fsr3_quality, frames 4500-8400 of the route, two runs each way, alternating): batch replay
+  2.03 / 1.88 ms a frame with the pass against 1.82 / 1.79 without, GPU 5.44 / 5.27 against 5.22 / 5.28 ms, 59.7-59.8 fps
+  either way: at most 0.2 ms of each, inside the spread of the runs.
+- **Not shown**: that the picture is better. Two runs do not reach the same frames, so there is no pair of pictures with
+  and without; the frames with the pass look sound. Not run on Windows, NVIDIA, Intel, the Deck; a fight with many enemies
+  and the 30 fps cutscene mode not measured.
 
 ## Frame rates above 60: feasibility (2026-10-25; a study, not implemented)
 
@@ -997,6 +1298,30 @@ not changed; it is to be retired).
   0.233 s at 60, 0.084 / 0.145 s stock, 0.165 / 0.232 s patched. A 2-frame freeze ends about 4 ms early (the first
   visit moves 1). The other frame-locked event counters of that census are load waits, handle counts, a dead BGM
   countdown and cosmetic fades (a lighting crossfade `71007f2f30`, model fades `71007f0984`); not listed.
+- **The chapter select's ring and map (2026-11-16)**: "the pointer moves too fast above 60". The aim itself (`7100920570`,
+  aim + 16) takes the step already: 1.80 map units a second at 60 and at 120. Two smoothings x += k (T - x) a frame did
+  not: the ring drawn (aim + 80, `710091f1c8`) eases to the aim at 0.3 while the stick moves it and 0.05 .. 0.15 after a
+  d-pad hop to a chapter, and the camera manager (`7100626308`) eases to its goal at the mode's rate (+0x328, the map's
+  is 0.15). At 120 a hop's glide took 0.125 s to 90 % instead of 0.25 s and the ring led the screen's middle by 37 px
+  instead of 74. Each k is now 1 - (1 - k)^step (`fps_ease`, `lifter/eh.rs` `FPS_EASE_SITES`; stock at 60): at 120 the
+  glide takes 0.25 s, the ring leads by 74 px and is back in the middle as late as at 60 (scripted d-pad hops and stick
+  holds from the title, Linux, RADV; not played by hand). **The camera manager's easing serves every camera of the game**
+  and is as frame-locked in a fight above 60; there it is left alone (eased only while the chapter select's update
+  `710091dba8` runs): its modes set the rate in about 40 places, none read, some may take the step themselves. Not done:
+  the aim's snap to a chapter when the stick is let go (`71009202bc`, 6 frames of t += 0.2: 0.1 s at 60, 0.05 s at 120;
+  the ring's own easing hides it).
+- **Below 60 fps real time and `frame_rate = 30 .. 59` (issue 210, 2026-11-25)**: `7100c1f600` clamped gameplay steps
+  to `[1.0, 2.0]` (dropping time whenever a frame exceeded 33.3 ms, so anything below 30 fps ran in slow motion), and
+  the converted frame-counter / smoothing sites (`fps_ci`, `fps_cf`, `fps_fs`, `fps_ease`) were gated on `frame_rate > 60`
+  (so hit-stops, Witch Time slow-downs, input windows, rumble and smoothings ran at half speed at 30 fps). `h_frame_clock`
+  now raises the gameplay step ceiling to `4.0` (15 fps, matching `scene_step.h` and the game's mode 2) and enables the
+  converted sites at every rate (no-op at steady 60; `fps_cf` and `fps_ci` clear carry on reaching 0). `frame_rate`
+  accepts `30 .. 960` (`30` and `40` added to PC settings, Options, launcher and `recomplauncher.json`): at `30`,
+  30 fps-mode scenes keep the console's native 2-pass mode; at `31 .. 59`, they run at `frame_rate` (`eva142` stays at
+  30 Hz). Measured in `p100_GomoraSlider1` (10 s ride displacement, Linux, RADV, vsync = clock): 1014 units at 60 fps
+  (`step = 1.00`), 986 at 30 cap (`step = 2.02`), 983 at 40 cap (`step = 1.50`), 994 at simulated ~19.5 fps
+  (`step = 2.94`, previously clamped to 2.0), and 883 at simulated 15.0 fps (`step = 3.93`, frames over 66.7 ms hit the
+  4.0 ceiling); zero errors.
 - **Next**: read the other 52 frame-locked sites (global frame numbers and the clock's own count stay as they are;
   the large per-object ones on the job threads, 600-1,000 fields with a varying add, are probably effects), then
   smoothings (x += k (T - x), adds whose ratio is between 1 and 2), other scenes (menus, cutscenes, Witch Time, other
@@ -1352,7 +1677,10 @@ Runs (muted, hidden window, copies of the save and of the user's graphics.ini; s
   "Personalizado", "Predeterminado"; ru "По умолчанию" and its label; the German "Automatisch" is now "Auto"), de (Randlos)
   and ko (전체 화면) again on the last build. **nl**: the game's own Dutch core text is empty (its ON / OFF and button guides are blank) and its messcore has
   no digits, so our values are partly blank there too; pt has the same files (not run). WT_LANGUAGE=en-GB showed the
-  Japanese text (the game's choice; gb not tested).
+  Japanese text: the game's defaults for a new save send en-GB, fr-CA and es-419 to Japanese (table at 0x71018541e4), so
+  since issue #160 `nn::oe::GetDesiredLanguage` answers en-US, fr and es for them (`runtime/language_pick.h`,
+  `tests/language_test.c`; empty save through the launcher on Linux: en-GB English, fr-CA French, es-MX Spanish). The
+  `_gb` layouts are no longer reached.
 - Without the mod (WT_MODS=none, `nomod_8rows`): the 8 rows, cursor wrap over 8.
 - Tests: pcmenu self-test (the new key API: set / get by key, a value none of the row's refused, the file's lines), pad
   self-test 61/61, lifter check 382 + 25 words and 200 words / 4,000 cases: all pass.
@@ -1418,6 +1746,126 @@ fragment stage family (#5318 .. #5438: 3D-noise octaves with hand-made derivativ
   as much as main against main (MAE 110-155 of 65535, the same pixels), so the clouds match within the game's own variation. The
   cloud wall in the fight looks the same. 0 Vulkan call failures.
 - Not run on AMD's Windows driver (the reporter's), NVIDIA or Intel. `WT_VK_CLOUD_SCALE` still caps the clouds' scale.
+## The volume light and the dispatcher (2026-11-21; issue 257)
+
+A GTX 1660 Ti at 900p waits for its GPU in play and in cutscenes (20 to 30 ms a frame in the reporter's log). Per pass
+(`WT_VK_PASSTIME`), the Chapter 1 ride on an RX 9070 XT spends 0.44 ms of a 3.35 ms frame in ONE draw into a 256x144
+target: vs #33 / fs #1710, drawn every frame from the title screen on (the pair the clouds' table above already shows as
+a large one). fs #1710 is the volume light: 22 samples of a 3D texture and of cube maps at an explicit level and 17
+gathers, in loops (4 jumps back), 75 dispatcher cases and 122 jumps, 156 KB of text.
+- **Fragment stages with jumps back run in order** when they have no shuffle (`mx_translate.c`, `loop_regions`): each
+  stretch of blocks that a jump back covers is a `for (;;)` around its blocks, a loop inside a loop a `for` inside a
+  `for`. A jump back sets `pc` and leaves its block, the rest of the stretch skips itself and the stretch runs again;
+  the `for` ends when `pc` points outside it. One trip is one turn of the game's loop; the dispatcher made one trip per
+  block. The step-back limit counts as before. 54 of the fragment stages a first run prepares change; all compile
+  (8,024 variations, no refusal). `MX_VK_VERSION` 22: every player's stages are translated again at the next start.
+  `WT_MX_LOOPS=0` (with a `WT_VK_CACHE` of its own): the dispatcher, as before.
+- **Left alone**: fragment stages with a shuffle and a jump back, the larger family (about 1,300 of the variations a
+  first run prepares): their quad snapshots are taken at the dispatcher's header with every lane of the wave in the
+  loop, and a lane that left a `for` is gone. Tried with a `for` that the wave leaves together
+  (`if (!subgroupAny(pc in the stretch)) break;`, 1,267 stages, all compile, the still scenes' picture right): the ride
+  fell from 119.7 to 62.9 fps, so they keep the dispatcher (`~/.cache/wt-257/shader-shuffle-loops-slower.diff`).
+  Vertex and compute stages: 12 vertex and
+  1 compute stage with a jump back, and 45 compute stages with only forward jumps, were tried in order and changed no
+  pass's time in the ride, so they keep the dispatcher.
+- **Measured** (Linux, RX 9070 XT, RADV; the ride, `phase p100_GomoraSlider1`, about 2,350 draws at 1600x900, old and
+  new in turn on caches of their own, second runs):
+
+  | GPU ms a frame | dispatcher | in order |
+  |---|---|---|
+  | the frame (`WT_VK_GPUTIME`) | 3.35, 3.35 | 2.51, 2.50 |
+  | pass 256x144, 2 colour (the volume light, 1 draw) | 0.431, 0.435 | 0.024, 0.025 |
+  | pass 100x56, no colour (1 draw) | 0.094, 0.104 | 0.022, 0.021 |
+  | pass 133x74, 1 colour | 0.038, 0.038 | 0.005, 0.005 |
+  | compute dispatches | 0.460, 0.462 | 0.462, 0.453 |
+  | pass 1600x896, 1 colour + depth (616 draws) | 0.901, 0.910 | 0.903, 0.894 |
+
+  Earlier pairs of the same two forms gave the same (3.32-3.35 against 2.50-2.52). The training room: the volume light
+  0.106 to 0.010 ms; the shop: the frame 1.87 to 1.70 ms.
+- **Picture**: two still scenes shot every 300 frames at 60, ten shots a run, old and new twice each. The training
+  room: old against old differs by 0.36 of 255 a pixel on average (0.9 % of the pixels by more than 24: the grain),
+  new against old by 0.34 and 0.37. The shop (it moves a little): old against old 2.2 to 3.5, new against old 0.7 to
+  1.2. The ride moves too fast for that (old against old 8 to 32); two frames side by side look the same, and the mean
+  colour per shot stays inside the spread between two old runs. No device loss in the 30 runs.
+- Not run on NVIDIA, Intel or AMD's Windows driver. The reporter's GPU time was not measured: whether this draw is as
+  large a share there is not known.
+## Shuffle-outside-loops shaders, alpha-test discard elision, and render-thread CPU (2026-11-22)
+
+Two GPU shader-translator changes (`MX_VK_VERSION` 24) and a set of Vulkan render-thread CPU changes:
+
+- **Fragment stages with shuffles AND jumps back (`mx_translate.c`, `WT_MX_LOOPS=2` default)**: inspecting all 4,383
+  fragment stages prepared on a first run showed that 1,267 have both a jump back and `SHFL`, and **zero** of those
+  1,267 have any `SHFL` or `VOTE` inside a loop stretch. When `loop_regions` confirms no `SHFL`/`qlead` lies inside any
+  `[r_lo, r_hi)` stretch, the stage now runs in order (`e->loops = e->seq = 1`): top-level `qlead` blocks take their
+  `mx_quad3` snapshots between blocks (as in issue 107) while each loop runs per-lane in a plain `for (;;)` with no
+  `subgroupAny`/`subgroupOr`/`mx_qneed`/`switch (pc)`. `WT_MX_LOOPS=1` keeps them on the dispatcher; `=0` disables all
+  loop regions.
+- **Elide unused alpha-test `discard` in the default Vulkan fragment variant (`mx_translate.c`, `WT_VK_EARLYZ=2`
+  default)**: 3,645 of 4,383 fragment stages emitted `if (!mx_alpha_ok(frag0.a)) discard;` with no `KIL`/depth/mask
+  write, inhibiting hardware Early-Z / Hi-Z even when alpha test is off or `ALWAYS`. The default Vulkan variant omits
+  that check and marks `out->early_tests = 2`, so `draw_prepare` selects the `MX_FO_NO_EARLY` variant whenever
+  `R.alpha_func` is `1..7` or `R.ms[1] != 0`.
+- **Vulkan render-thread CPU (`nvn_vk_draw.c`, `nvn_vk_m4.c`, `nvn_vk_pcmenu.c`, `nvn_gl.c`, `nvn_front.h`)**:
+  - **4,096-entry direct-mapped texture handle cache** (`g_tex_hc`) shared across `tex_lookup`, `resolve_sampler`, and
+    `OP_TEXTURES`, caching `VkSampler` (with `g_smp_gen` reset on PC-menu aniso/bias changes and a hash-indexed
+    `sampler_get`), `dims`/`isint`, and the fully resolved `(VTex*, VkImageView, VkSampler)` gated by per-target
+    `VTex.attach_gen` and `VTex.touch_gen` (`WT_VK_TEXMEMO=0` off, `=2` verifies every hit).
+  - **O(log N) disjoint-interval CB lookups**: `cb_inside`, `cb_overlap`, `cb_kept_from`, `cb_kept_discard`, and
+    `cb_new` use upper/lower-bound binary search on sorted non-overlapping live/kept intervals instead of walking from
+    `addr - g_live_max` or scanning `0..g_cb_hi`; replaced `qsort` in `cb_kept_index` with inline shell-sort, skipped
+    steady-state `qsort` in `tcl_build`, and removed duplicate `cb_pf_any`/`cb_live_upper` calls in `buf_ref` and
+    `vrc_cb_touch` (`WT_VK_CBPF=2` checks exact equivalence).
+  - **Split `R.gen` and targeted range invalidation** (`WT_VK_RING_RANGE=0` reverts to full invalidation): separated
+    `R.ring_gen` (`c2_ref`), `R.tex_mem_gen` (bumped only when a write overlaps a texture cluster via
+    `nvn_front_tex_cluster_hit`), and `R.vrc_gen`; targeted guest-memory writes (`OP_UPDATE_UBO`, `OP_CLEAR_BUF`,
+    `OP_COPY_BUF_BUF`, counter reports, CB landings) invalidate only overlapping `R.acache` slots via tombstones instead
+    of flushing all 8,192 entries. Static index buffers in `OP_DRAW_ELEMENTS` / `OP_DRAW_INDIRECT` now use `vrc_ref`
+    (`WT_VK_VRC_IB=0` off).
+  - **State shadowing and `draw_prepare` / `scan_list` cleanup**: cached `vin_describe` and vertex attribute masks with
+    a 256-entry `vertex_vkfmt` LUT and no-op filtering in `OP_VATTR`/`OP_VSTREAM`; shadowed `vkCmdSetVertexInputEXT`,
+    `vkCmdBindVertexBuffers`, `vkCmdBindIndexBuffer`, Set-1 `vkCmdBindDescriptorSets`, and `vkCmdPushConstants` under
+    `dsh_on()` / `dsh_forget()`; added a 512-entry render-thread cache in `pipe_get`, `__builtin_ctz` bit-loops and
+    cached per-stage Set-1 binding hashes in `draw_prepare`, and word-wise hashing + `D.has_vids` skipping in
+    `scan_list`/`scan_draw`.
+- **Measured** (Linux, Ryzen 7 7800X3D + RX 9070 XT RADV, `g120.ini`, interleaved against `33ece63` on warm caches):
+
+  | Scene (`>1800 draws`) | Metric | Baseline (`33ece63`) | New | Change |
+  |---|---|---|---|---|
+  | Ride 900p (`p100_GomoraSlider1`, ~2,370 draws) | Batch replay (CPU) | 5.26, 5.30 ms | 3.37, 3.30 ms | **-36.8%** |
+  | Ride 900p | Draw preparation (CPU) | 3.41, 3.44 ms | 2.11, 2.03 ms | **-39.6%** |
+  | Ride 900p | Render thread busy (`WT_LPROF`) | 63.4% | 38.0% | **-40.1%** |
+  | Ride 900p | Stream-ring copied / resets | 5,849 / 5,772 KB (8.8 rst) | 1,584 / 1,587 KB (2.0 rst) | **-72.7%** |
+  | Shibuya 4K (`p120_ShibuyaScramble`, scale 2.4, ~2,110 draws) | GPU time (`WT_VK_GPUTIME`) | 6.98, 6.98 ms | 4.98 ms | **-28.7%** |
+  | Shibuya 4K | Main lighting pass `3456x1958` (1,100 draws) | 0.896 ms | 0.344 ms | **-61.6%** |
+  | Shibuya 4K | Batch replay (CPU) | 5.16, 5.29 ms | 3.33 ms | **-36.3%** |
+  | Shibuya 4K | Stream-ring copied / resets | 6,507 / 6,697 KB (10.1 rst) | 2,203 KB (1.7 rst) | **-66.6%** |
+
+  Isolation at 4K Shibuya (`>1800 draws`): `WT_MX_LOOPS=2` alone cut GPU time from `7.06` to `5.45 ms` (`-22.8%`), and
+  adding `WT_VK_EARLYZ=2` brought it to `5.24 ms` (`-25.8%`). Local-variable `mx_wm` batching in compute shaders was
+  also tested and reverted after regressing compute dispatch time (`0.447 -> 0.567 ms` on Ride, `0.399 -> 0.418 ms` at
+  4K Shibuya).
+- **Checks**: 0 failures on `WT_VK_CBPF=2 WT_VK_TEXMEMO=2`, 0 runtime Vulkan validation errors (`WT_VK_VALIDATE=1`),
+  all C translator tests (`mx_loop_guard_test` including new A1/A2 cases, `mx_quad_test`, `mx_prev_test`) and 54/54
+  `wtbuild` Rust tests pass. Still-scene screenshots (`p9a0_training`, `p9a0_shop`, 60 fps): `p9a0_training` matches to
+  0.0006/255 (max 2) outside the two horizontally scrolling Enochian rune strips (0.36/255 full frame, matching
+  old-against-old); `p9a0_shop` matches to 0.39–0.48/255 (0.21–0.36% >24). Not tested on Windows, NVIDIA, or Intel.
+- **The variant for an alpha-tested draw is made ahead (2026-11-27, issues 257, 323)** (`nvn_vk_m4.c` `noearly_sibling`,
+  `job_prep`, `pw_main`; `WT_VK_NOEARLY_AHEAD=0` as before). Since the discard elision above (`#276`, v0.14.0), nearly
+  every fragment stage has `early == 2`, and a draw whose alpha function is `1..7` or that uses alpha-to-coverage takes
+  a second variant, `MX_FO_NO_EARLY` (`nvn_vk_draw.c`). Only that draw asked for it, so the first such draw of each
+  stage translated and compiled the variant with the game held. A v0.16.0 player's 28-minute log on a new cache
+  (GTX 1660 Ti, Xeon E5-2643 v2): 529 holds, 19.3 s in all (250 stages made at a draw, 7.3 s; 264 libraries compiled at
+  a draw, 11.5 s); the same player's v0.12 and v0.13 logs have 0 to 8 stages made at a draw. The variant is now made
+  with its plain one: by the workers (`job_prog` and spawned fragment jobs, including non-GPL / GPL=1 / offline paths),
+  with its library, and by the first-run preparation (`job_prep`), whose marker is named `..._int2ne_...` (keeping
+  `_int2_` when `WT_VK_NOEARLY_AHEAD=0`) so an install prepared before this prepares once more.
+  Linux, RX 9070 XT (RADV), `wtbuild perf-bench run cutscene 1.0` (title + Shibuya cutscene on fresh caches,
+  `WT_VK_HOLDLOG=1`): before (`WT_VK_NOEARLY_AHEAD=0`) 115 holds / 775 ms (54 stages made at a draw / 698 ms, 57 stage
+  libraries compiled at a draw / 38.5 ms, 100 hold lines with forced outputs `80000000`, prep 23.4 s / 6,271 variants);
+  after 22 holds / 110 ms (4 stages made at a draw / 0 ms, 7 stage libraries / 0.1 ms, 0 hold lines with `80000000`,
+  3,751 variants made ahead, prep 43.6 s / 10,073 variants); `WT_VK_GPL=0` after: 4 stages made at a draw / 0 ms, 0 hold
+  lines with `80000000`, 3,751 variants made ahead, prep 40.3 s. `wtbuild smoke` passes; 60 fps, 0 device losses.
+  Not run: Windows, NVIDIA and Intel; preparation time on the reporter's Xeon.
 ## Launcher and in-game look (2026-11-01)
 
 One design language for the launcher's screens, the PC settings panel and the first-start screen, from the project's
@@ -1518,6 +1966,25 @@ Discord without an error.
   story scene in the fight, the results and the next phase; Expert and Standard from two saves; "Tokyo: Shinjuku" against the banner on screen; the
   area held across phases. On the real client: the card shown, one connection held for a 130 s run, and every activity accepted.
 - **Time** is wall clock from entering the chapter, not the game's Play Time: it runs on through a pause.
+
+## Recomp Achievements (initial support)
+
+`runtime/achievements.c` vendors the [Recomp Achievements](https://github.com/elripalda/RecompAchievements) C SDK
+(`runtime/third_party/rl_achievements/`) and exposes Witch Time's 50-achievement set (story chapter clears, difficulty
+completion, Platinum & ∞ Climax Pure Platinum mastery, Golem & Rodin bosses, Witch Trials 1–3, and all weapons/Infernal
+Demons; docs/RE_NOTES.md section 12; full list in [docs/ACHIEVEMENTS.md](ACHIEVEMENTS.md)) over `RL_SESSION`. Outside
+RecompLauncher (`RL_SESSION` unset), every call is a no-op.
+
+- **Live unlocks & existing saves**: `f_7100b2a6c0` (`h_chapter_record_save`), `f_7100b2c740` (`h_side_chapter_record_save`),
+  `f_7100b2cf90` (`h_weapon_unlock`), and `f_7100b2d050` (`h_demon_unlock`) evaluate achievements live; `achieve_tick` also polls
+  `f_7100b29be0` and the save bitmasks (`save_obj + 6492` / `+ 6496`) so saves loaded through `nn::fs` (`SlotData_*.dat`) report
+  already-earned achievements right after `save_loaded` (Casual) and un-relifted builds still report unlocks.
+- **Events list (after v0.16.0)**: unlocks are named events (`rl_ach_event`), the list is hosted by RecompLauncher from
+  [docs/achievements.json](achievements.json) (written from `wt_ach_defs`, checked by `tests/achievements_test.c`); points follow the
+  list format (5, 10, 25 or 50; 1,240 in all). v0.16.0 sent native ids and its own list.
+- **Not tested**: no run against RecompLauncher itself, only the fake socket of the test; the list has not been uploaded.
+- **Rich presence & Casual mode**: forwards chapter/verse/difficulty/area via `rl_ach_presence`, and marks the session Casual (`debug`)
+  if a mutating `WT_DEBUG` command is executed.
 - **Area** is blank after Continue until the next banner: a phase does not always raise one.
 - **Not tested**: Windows was compiled, not run. Chapters other than those two come from the game's tables.
 
@@ -1611,6 +2078,69 @@ The changes (`runtime/nvn_vk_draw.c`, one switch each, all on by default):
   is an overlay; every ring copy of the destination is patched by `vkCmdCopyBuffer` in the slot's `up` command buffer, and
   the bytes reach guest memory when the source's writer has finished (oldest first, merged with a snapshot). Other CPU reads
   and writes of the destination, changes of the source and the game's fence waits settle first.
+- **The fence, answered on the game's thread (2026-11-14)** (`nvn_vk_sync_done`, `WT_VK_SYNCJOB=1` as before): any
+  compute buffer live or kept, or any GPU copy in flight, sent the game's fence wait to the render thread's job, which
+  runs after the batch being replayed. B3 always has kept buffers, so the game stood at its fence for the whole replay of
+  the next frame. Now only what the fence's own frame left behind does that: pending buffers (the batch before's), and a
+  GPU copy whose writer is at or before the fence (`g_gcp_min`; `slot_poll` settles finished copies during a replay).
+  An AYN Thor (Adreno 740, Turnip), a Shibuya street: 54 -> 59 fps. Linux, RX 9070 XT: the same frame rate at 60 and
+  at `frame_rate = 120` (118.8-119.7 against 117.1-118.8); the log's `nvn_vk_sync:` line counts 0.5-1.9 such answers a
+  frame. `WT_VK_CBKEEP=2` (a touch of a kept range ends the run on Linux) over 150 s of the street and a 9 minute run
+  at 120: nothing. Not run: a fight with enemies, cutscenes, Windows, NVIDIA and Intel.
+- **Less work per draw (2026-11-20, issue 257)**: three cuts found with the sampler (`WT_LPROF`) in the Chapter 1 ride
+  (about 2,340 draws a frame at `frame_rate = 120`). The walks of the live compute buffers keep each entry's end beside
+  its start and skip an entry that cannot hold or meet the range without reading its buffer (`g_live_end`; `cb_inside`
+  stops at the first entry that starts above the range). The key of a texture descriptor set is mixed a word at a time
+  instead of a byte at a time. And what the texture and sampler pools answer for a unit is kept while the pools and the
+  handle stay as they were (`tex_lookup`, `nvn_front_pool_gen`; `WT_VK_TEXMEMO=0` asks every time): the bind command
+  asks, the draws that follow read it. Linux, RX 9070 XT, three runs each way in turn: the render thread's replay
+  6.18-6.33 ms a frame before, 5.54-5.68 after (a tenth less); the frame rate is at its cap either way on this PC.
+  `WT_VK_TEXMEMO=2` and `WT_VK_CBPF=2` (both paths, compared) over the ride and 170 s of Shibuya: no difference found.
+  Not run: Windows, NVIDIA and Intel, other chapters, a play by hand.
+- **Texture write-watch questions by frame (2026-11-20, issue 257)** (`nvn_gl.c` `tcl_build`; `WT_VK_TEXCLUSTER=2` as
+  before): the clusters a batch asks about whole were made of the ranges the batch before had checked. A frame of B3 is
+  two or three batches that draw with different textures, so a batch found almost none of its textures in them and each
+  asked for itself. They are now made of the ranges checked in this frame and the one before. The ride at
+  `frame_rate = 120` (`WT_VK_PREPTIME=1`): 505-534 questions a frame before, 122-135 after (own questions 455-480 to
+  under 1), `GetWriteWatch` 0.50-0.53 ms a frame to 0.21-0.22; the render thread's replay, three runs each way in turn,
+  5.49-5.52 ms to 5.26-5.29. A movie (ev6106, jumped to with `phase pc80_MOVIE_ev7010`) plays and advances both ways.
+  Not run: Windows (its `GetWriteWatch` refuses a range over the edge of an allocation; such a cluster asks texture by
+  texture as before), NVIDIA and Intel, a play by hand.
+- **A late frame no longer waits for one more tick, and the game's fence poll no longer stands behind the replay
+  (2026-11-21, issues 156 and 257)**. Two waits of the game's threads that the logs of both reporters showed
+  (`nvn_perf: ... pace`, `nvn_jobwait: ... with a timeout under 1 s`), each with its switch:
+  - `display.c` `display_present_plan` (`WT_PACE_LATE=0` as before): after a frame that missed its tick the game was
+    released at the NEXT tick, as behind a display with vsync and two buffers, so a game thread a little over n ticks
+    per frame got n + 1 ticks: 30 fps for 17 ms at 60, 60 fps for 13 ms at `frame_rate = 120` (the 120 / 60 / 40 steps
+    issue 156 describes), 20 fps for 34 ms in a 30 fps cutscene. It is released at once now; the next frame is due one
+    interval after the missed tick, so nothing changes for a game that keeps its ticks.
+  - `nvn_gl.c` `sync_poll_here` (`WT_SYNC_POLL=0` as before): B3's draw thread (MainDraw) spins on
+    `SyncWait(sync, 0)` until an object's fence has finished (`0x7100b986d4`). Each question was a job of the render
+    thread and stood behind the batch being replayed: 3.9 ms of every frame in issue 156's ride, 5.7 ms here with a
+    slowed replay, and 398 jobs a frame with issue 257's GPU behind. While the render thread is busy the caller now
+    waits on its own thread for the render thread's count of finished submissions to move, 1 ms at most, and answers.
+  Measured on Linux, RX 9070 XT, the Chapter 1 ride (`phase p100_GomoraSlider1`, about 2,350 draws), two runs each way
+  in turn, with test switches that are not in the tree (replay made 2.3 times longer, the game's thread 5 or 14 ms
+  longer per frame; `~/.cache/wt-257`): at 120 with the slow replay 61.1-64.4 fps before and 71.2-72.4 after (frame
+  time 13.9-14.1 ms on a replay of 13.7-13.9: the render thread alone sets it); with the game's thread slowed too
+  62.3-62.8 before, 62.0-62.4 with the poll alone, 64.3-65.1 with the late frame alone, 69.5-69.8 with both; at 60 with
+  a 20 ms game thread 30.0 before (15.5 ms of each frame asleep) and 50.2-50.3 after; scale 3.0 at 120 102-105 before,
+  107.6-108.4 after. The game's speed is the same: the player moved 1185 / 1196 / 1190 units in 15 s of the ride at
+  30 (before), 50 (after) and a steady 60 fps. Polls per run 6,000-10,000 both ways (the first form, an answer without
+  a wait, made 32 million). Not run: Windows, NVIDIA and Intel, a display lock (the runs are hidden windows on our own
+  clock), `latency = low / lowest`, a play by hand.
+- **A recording thread (2026-11-20, issue 257; `WT_VK_REC=1`, off by default: a test)** (`nvn_vk_rec.c`): in the ride a
+  quarter of the render thread's time is the driver's (RADV), most of it in the draw calls and the binds just before
+  them. With the switch on, those calls and the simple state changes (15 + 14 functions, about 17,700 calls a frame) go
+  through a single-writer queue to a second thread that makes them in order; every other call that records into,
+  begins, ends or resets a command buffer first waits until the queue is empty (`rc_flush`, about 470 times a frame, a
+  fifth of them find it not empty), and so do the DLSS, FSR 4 and frame generation hand-overs. The queue's counters sit
+  on cache lines of their own and the writer hands over once per draw: without that it gained nothing. The ride at
+  `frame_rate = 120`, off and on in turn: replay 5.93 / 5.54 / 5.61 ms a frame against 4.93 / 5.14 / 5.08. The
+  recording thread spins while the render thread works (most of a core) and sleeps when the queue stays empty. With the
+  validation layer: the ride, Shibuya, and Shibuya with `upscaler = fsr3`: no message but the old
+  ShaderOutputNotConsumed one. Not run: Windows, NVIDIA and Intel (the driver's share differs there), DLSS, FSR 4, frame
+  generation, a play by hand.
 
 | Shibuya, 200 s | fps | at 60 | 1 %-low | p90 / p99 ms | GPU ms p50 | render: replay / GPU wait ms a frame |
 |---|---|---|---|---|---|---|
@@ -1633,6 +2163,67 @@ sampler showed it each time); only all four parts together free the render threa
 
 Not checked: Windows, NVIDIA and AMD's Windows driver (the paths were run on RADV only), the Steam Deck, other chapters
 (indirect dispatches whose group counts compute writes still wait on the CPU; none in Shibuya), the OpenGL renderer (unchanged).
+
+**Counts with more than one record (2026-11-09; issues 120, 156).** The demon rides, cutscenes and the title draw a few
+objects with `maxDrawCount` 2: the count is compute's, the records are the game's. Those counts were still read on the CPU,
+so in every such frame the render thread submitted and waited for the GPU once (`indirect_src` from the count read, found
+with a test-only histogram of `slot_wait` callers), and the frame again cost replay plus GPU: a Windows RX 6600 log has the
+Chapter 1 Gomorrah ride at 16 fps with 39 ms of GPU wait in a 54.5 ms replay. Now the GPU reads those counts too
+(`recs_bounded`: every record's indices must lie inside the index buffer, since the ones past the count are bound though
+never drawn; `WT_VK_GPUCOUNT_MULTI=0`: off). Measured in that ride on the RX 9070 XT at 1080p, scale 1.0: wait for the GPU
+3.7-6.7 ms to 0.2-0.3 ms a frame, batch replay 19-25 ms to 15.6-16.9 ms, 4.1 to 3.1 submissions, GPU time the same
+(4.4-7.8 ms). Not measured: Windows, AMD's and NVIDIA's own drivers, and whether the reporters' GPUs alone fit the frame.
+
+**The exposure copies when the GPU is behind (2026-11-12; issue 156).** A v0.9.1 log from an RX 6800 XT (1440p, scale 2.4)
+still had the ride at 22-26 fps in its busiest stretch: "GPU copies: ... 0.3-0.84 settled with a wait" a frame, 10-22 ms of
+GPU wait in a 27-40 ms replay. The four exposure copies of a frame are overlays that read the kept luminance buffer
+(`gcp_add`), and compute writes that buffer again every frame; `cb_new` then settled the overlays first, which waits for the
+last frame whenever the GPU has not finished it. Now the slot's `up` command buffer, which runs before the dispatch, copies
+those bytes into a slot of a small side buffer and the overlay reads the slot from then on (`gcp_src_rewritten`;
+`WT_VK_GPUCOPY_SIDE=0`: off; the log line counts "moved to a side slot"). Reproduced on the RX 9070 XT only with the GPU
+loaded by other copies of the game (Shibuya, 1440p, scale 2.4, on and off side by side under the same load): settled with a
+wait 0.96-0.97 to 0.00 a frame, wait for the GPU 15.7-22.9 to 0.4-0.8 ms, batch replay 22-31 to 7-8 ms, 29-33 to 45 fps. A
+test-only compare of the slot's bytes with the ones the wait would have read: 14,000 of 14,000 equal. Not measured: the ride
+itself, Windows, AMD's and NVIDIA's own drivers.
+
+## The lifted code for the player's own processor (2026-11-13)
+
+After Astral Chain Recomp (same engine family, MIT), which builds its lifted code at `-march=x86-64-v3` and lowers the
+table lookup to byte shuffles. Ours was built for any x86-64 (SSE2): each lane of a fused multiply-add was a call to
+`fmaf` (31,067 vector sites and 3,409 scalar ones in main), each rounding a call, and `v_tbl` (18,201 sites) a byte loop
+whose single-byte stores the next whole-register load cannot forward from.
+
+- **The level** (`Target::cpu_level`, `tools/wtbuild/src/target.rs`): the compile step asks the PC it runs on, always the
+  player's own: `-march=x86-64-v3` with AVX2 and FMA, `-march=x86-64-v2` with SSE4.2, nothing on an older processor
+  (`WT_CPU_LEVEL=1|2|3` forces one; `build/logs/compile.log` names it). Only the lifted code: the runtime, built once for
+  everyone, stays as it was. `-ffp-contract=off` stays, so nothing is fused that the game did not fuse. At v3 game.so
+  has 41,684 fused multiply-add instructions where the baseline has 123,904 calls to `fmaf`.
+- **`v_tbl`** (`runtime/neon.h`, with SSSE3, so at levels 2 and 3): one `pshufb` per table register. 4,000,000 random
+  cases (every length, both widths, TBX, overlapping registers) equal to the loop at -O1 and -O2; a shuffle-multiply-shuffle
+  pass 21.9 ns to 4.0 ns.
+
+Shibuya, scale 1.0, 330 s, on the Ryzen 7 7800X3D, the two builds in turn (the first baseline run started at load 8.3,
+right after a compile; the other three at 1.5-2.9):
+
+| run | fps | at 60 | 1 %-low | p90 / p99 ms | CPU ms a frame: main, render, MainJob1, MainDraw |
+|---|---|---|---|---|---|
+| baseline | 59.9 | 97.1 % | 49.2 | 17.5 / 20.3 | 3.9, 4.6, 3.4, 1.4 |
+| v3 | 60.0 | 98.3 % | 52.0 | 17.3 / 19.2 | 3.0, 4.2, 2.6, 1.1 |
+| baseline | 60.0 | 98.4 % | 51.5 | 17.3 / 19.4 | 3.4, 4.1, 3.0, 1.1 |
+| v3 | 60.0 | 98.0 % | 51.2 | 17.4 / 19.5 | 3.2, 4.3, 2.7, 1.2 |
+
+The game's threads take about a tenth less CPU (main 3.4 to 3.0-3.2 ms, MainJob1 3.0 to 2.6-2.7 against the quiet
+baseline); the frame rate is the same here, where this PC holds 60 either way. `tools/lifter-check` (`LIFTER_CHECK_CFLAGS`
+adds flags): 695,403 cases, no failure at the baseline, `-march=x86-64-v2 -O2` and `-march=x86-64-v3 -O2`.
+
+Tried and not kept: the host runtime at `-O2` instead of `-O1` (theirs is `-O2`; `link.rs`). Same game.so, the two
+runtimes in turn, two runs each, all from a quiet PC: render(host) 4.2 to 4.1 ms a frame both times, 98.4-98.5 % against
+98.4-98.6 % at 60, p99 19.2-19.4 against 19.0-19.1 ms. Too little for a change to code that every system's release shares
+and that only Linux was run on.
+
+Not checked: a slower processor (where the saving could reach the frame rate), level 2 in the game, Windows, other
+scenes. Every player's game compiles again once. A build copied to a PC with an older processor stops at an illegal
+instruction until it is compiled there (no check at start).
 
 ## Cutscenes on a slow disk (2026-11-05; issue 136)
 
@@ -1662,10 +2253,49 @@ read once at start and about 119 MB of code resident.
   over 1 s (worst 1.4 s). With the pack, up to 9 frames went over 1 s, the worst 4.7 s.
 - `WT_VK_RS_PREP=0`: no measurable difference.
 
-On a hard disk `bc7_textures = off` is therefore the faster choice. The pack stays the default; issue 136's reporter was
-asked to try it.
+On a hard disk `bc7_textures = off` is therefore the faster choice. The pack stays the default.
 
-Not checked: Windows (the prefetch only compiled there, and Wine reads the whole image at load anyway), a real hard disk.
+**The reporter's hard disk** (2026-11-05, a version before v0.8.1: no `code prefetch` line): with `bc7_textures = off` the log has no
+watchdog report (three before), and the worst frame after loading is 0.8 s, at the cutscene's start (before: 3.7, 1.8 and
+2.5 s). The three decode threads kept up on their 4-core i3-12100F: 17 of 3500 textures were not ready at their use.
+
+**Decision**: the game does not turn the pack off by itself. A drive's seek-penalty flag is cheap to read, but USB
+enclosures and RAID report it wrongly, and timing the reads depends on what the page cache holds, so the picture would
+change from run to run. What off costs depends on the CPU, and this is one machine. Instead the launcher's Converted
+textures row has **Turn off / Turn on**, which only writes `bc7_textures` and keeps the folder, and its note names hard
+disks. Checked headless on Linux: the button flips the key both ways and the row keeps the focus.
+
+Not checked: Windows (the prefetch only compiled there, and Wine reads the whole image at load anyway), the prefetch on
+a real hard disk.
+
+## Video memory over a session (2026-11-10; issue 153)
+
+A GTX 1050 Ti (4 GB) log showed "device memory" climbing from 1425 MB to 3810 MB in 37 minutes. Measured on an RX 9070 XT
+(RADV), 1280x720, scale 1.0, `upscaler = fsr3`, with the `nvn_vk_mem:` line added for it (every 600 frames: MB in blocks,
+MB handed out, per class, and the driver's VK_EXT_memory_budget numbers):
+
+| point of a 40 minute session | MB in blocks | MB handed out |
+|---|---|---|
+| title | 1472 | 1149 |
+| Chapter 1, fight | 2688 | 2273 |
+| back at Chapter Select | 2688 | 1496 |
+| Chapter 3, fight | 3136 | 2730 |
+| back at Chapter Select | 3136 | 1500 |
+| Chapter 2, fight | 3456 | 3004 |
+
+- **Not a leak**: what is handed out returns to 1500 MB at every Chapter Select. The climb is each chapter's own need plus
+  the pool keeping its 64 MB blocks (`vmem_free` gives back only allocations above 16 MB): after a chapter 1.3 GB of the
+  image blocks is free, but only 7 of 39 blocks are empty; the next chapter fills the free ranges first (5 % free at a peak).
+  Nothing was lost to full free lists.
+- **Chapter 2 alone needs 3.3 GB** in blocks (2.9 GB handed out) straight from the title. `bc7_textures = off` changes
+  nothing: BC3 and BC7 are both 8 bits a texel, where the console's ASTC 8x8 is 2.
+- **The budget was not acted on.** New blocks went to system memory only when the driver refused one (issue 22); a 4 GB
+  card on Windows did not refuse at 3810 MB. Now a new block that would pass the driver's budget for its heap is treated
+  as refused (`vmem_over_budget`; `WT_VK_BUDGET=0` turns it off, `WT_VK_BUDGET=N` is a test budget of N MB). Chapter 2
+  with `WT_VK_BUDGET=2800`: 448 MB in system memory, the driver's count 2861 MB (its count trails the allocations),
+  57.7 fps against 60.0 here. Not run on Windows, on NVIDIA or on a 4 GB card.
+
+Left: a half-size option for the textures whose ASTC blocks are 8x8 or larger (the only thing that lowers the need).
 
 ## Aspect ratios: 21:9, 32:9, 9:10 ... (2026-10-28; experimental)
 
@@ -1818,8 +2448,14 @@ the scissors per draw (16:9: `107 43 200 10`; 21:9: `0 43 268 10`), then gdb up 
 `target_w` (that width times 1280 / (720 * ratio), only for its two calls there) and `clip_cmd` (`0x7100d04414`, only for
 its call at `0x7100c1e388`: the rectangle on the stack moved right by half the extra width before it is copied). Checked
 at 21:9 in a Verse 3 fight: the scissors equal 16:9's, the three bars full, with the HUD at the edges and centred.
-Wider than 16:9 only. **Verse results screen**: reported not reaching the right edge; not reproduced yet (a scripted
-run does not finish a verse).
+Wider than 16:9 only. **Verse results screen**: `hud0200` (main) and `huda07a` (Jeanne side missions) both place their root
+(el 0) at (0, 0) while anchoring their backdrop and score rows at x = 640 (the 16:9 right edge), so `h_ui_element`'s
+`>= 200` corner shift left them in 16:9 while the "VERSE #" badge (`hud0210`, el 0 at 560) moved out to the right edge.
+`h_ui_element` now shifts `hud0200`'s root (and `huda07a` el 3, 4, 5, keeping el 37 centred at 0) right by half the extra
+width when `hud_area = screen`; with `hud_area = 16:9` (or narrower than 16:9), `hud0200`'s 600 x 720 right-anchored
+painted backdrop (el 26, 27; el 27, 28 in `en-GB`, matched by kind / type / size) scales uniformly around its diagonal edge
+and `huda07a`'s 500 x 720 backdrop (el 3, 4) widens / tallens to reach the screen's edges. Verified against the real
+`ui_hud*.dat` layouts across all 13 languages at 16:9, 21:9, 32:9 and 9:10; not yet checked by an in-game screenshot.
 
 What it takes (found by reading main with `llvm-objdump` and by gdb watchpoints on the lifted code):
 - **The screen size**: `0x710070a740(int *w, int *h)` stores 1600x900 (docked), `0x710070a760` 1280x720 (handheld);
@@ -1855,6 +2491,246 @@ What it takes (found by reading main with `llvm-objdump` and by gdb watchpoints 
   only pass through.
 
 Next: a run on a 21:9 monitor.
+
+## HDR: Linux, and the scene's lights above white (2026-11-11; issue 180)
+
+The HDR output of finding 147 (an HDR10 or scRGB swapchain, the game's 8-bit picture turned into light by one pass,
+`nvn_vk_draw.c` `hdr_*`) showed the SDR picture inside an HDR signal: nothing was brighter than `hdr_paper_white`. And it
+was Windows only. Now:
+
+- **Linux** (`hdr = auto | on`): the same swapchains on Wayland. Whether the desktop's HDR is on for the window, its white
+  and the monitor's peak are SDL's window properties, read at every present (`hdr_query`). The surface's format list was
+  read into 64 entries and Mesa lists 81 on Wayland (9 formats in 9 colour spaces), so the HDR ones were cut off: 256 now.
+  X11 offers no HDR swapchain. With `hdr = on` and the desktop's HDR off the white is 203 nits (BT.2408).
+- **The scene above white** (`hdr_peak`, auto = 203 nits x the headroom the desktop says on Linux (issue 180: the white is 203 there, the reference the desktop shows at its SDR brightness), 1000 on Windows). The four tone map stages
+  (`stage_fx` FX_GRAIN) get another translation while HDR is on (`nvn_vk_m4.c` `hdr_stage_text`, a part of the stage's
+  hash per peak / white): the game's curve is a toe, a straight part and from `c4[20]` a shoulder that ends at `c4[16]`
+  (in Shibuya the shoulder's size `c4[21]` is 0: a cut at white). The translation leaves it alone and multiplies the
+  finished colour by one gain per pixel, from the largest channel: the shoulder with the same start and slope that ends
+  at peak / white instead of at white, over the game's own value. So up to where the game's curve bends nothing changes,
+  and the hue the grading gave a pixel is kept.
+- **Where it goes**: the tone map's target is R11G11B10F, so it holds those values as it is. FXAA then draws it into the
+  8-bit window texture (cut at white), the HUD goes on top, the present is as before. The HDR pass reads that frame's
+  tone map target next to the 8-bit picture and adds what it holds above white, where the picture still shows the scene
+  (where the two differ by more than 0.06 .. 0.25 it adds nothing: the HUD, a menu, the PC panel). No image of the game
+  changes its format. A first version made the window textures 16-bit floating point instead: FXAA writes NaN where its
+  four corners are black (0 in 8 bits, kept in floating point), and the HUD's additive parts summed to 2.2 times white.
+- **Rows**: HDR, HDR white, HDR peak in the PC panel (the two brightness rows only while the picture goes out as HDR) and
+  in the launcher's Graphics section, and all three in the Options screen's PC Settings tab. All three apply while the game runs.
+- **Measured** (RX 9070 XT, RADV, KDE Wayland with the desktop's HDR off, `hdr = on`, white 200, peak 1000, Shibuya, the
+  presented HDR10 image read back with `WT_HDR_SHOT=<frame>` and decoded): white is 199 nits as before; in two frames 0.24 %
+  and 0.75 % of the pixels are above 205 nits, 0.12 % and 0.34 % above 400, the brightest 777 and 835 nits (930 with
+  `hdr_gamma = srgb`): fires, muzzle flashes, the magic circle and its sparks. The HUD stays at white. A 1250x1000 window (bars above and below): the same
+  places. Validation layer, 3,700 frames: no message from the pass.
+- **Not done or not seen**: nobody has looked at it on an HDR monitor (the numbers above are a read-back). `hdr = auto`
+  with the desktop's HDR on was not run. Windows was not built or run here (no SDK on this PC). Cutscenes, other chapters
+  and FSR were not run with it. `WT_VK_CACHE=<an empty folder>` crashes in a preparation worker (`stagelib_ensure`) on
+  this PC, also on the commit before this work: not looked into.
+
+## macOS (2026-11-11; experimental, Apple silicon)
+
+Built and run on a Mac mini (M5 Pro, macOS 27.2, Apple clang 21, MoltenVK 1.4.2 and SDL 3.4 from Homebrew), from a
+checkout: `wtbuild setup` passes every step (compile 409 files in 4 min with 14 jobs, `game.dylib` 94 MB; the picture
+book's program too), `wtbuild smoke` and `cargo test` pass. README, "Build (macOS)"; `tools/wtbuild/README.md`, "macOS".
+
+Runs with a hidden window (`WT_SHOW=0`) and scripted keys, pictures from `WT_SHOT_EVERY`: first-run shader preparation
+(8,024 stages, about 65 s), the title screen, the menus up to the story's start, the opening movie (FFmpeg) and the
+prologue's first cutscenes in the 3D world, 300 s without a stop: 0 Vulkan call failures, 0 operations not implemented.
+30 fps on the title and in the movie, as set; **60.0 fps in the prologue's scenes** (1 % low 54-56). MoltenVK has no
+`VK_EXT_graphics_pipeline_library`, no dynamic vertex input and not all of extended dynamic state 3, so the renderer
+takes its whole-pipeline path there (a first use can hold a frame, as on the GPUs of finding 116).
+
+For every system, found there: `nvn_stub.c`'s object table hashed by the low 12 bits of a product, which only bits
+3..14 of an object's address reach, so the 40,000 buffers at a regular stride shared a few hundred of its 4,096
+chains; it has 65,536 chains picked by the high bits now (no measurable change in these scenes).
+
+What macOS needed (`__APPLE__` in the runtime, `Target::MacOS` in wtbuild):
+
+- **The window on the first thread.** AppKit works on the program's first thread only: `display_init` makes the window
+  there, `boot.c` reads its events while it waits for the game's thread (`display_main_wait`), the render thread has
+  its surface made there (`SDL_RunOnMainThread`), and the title is set there.
+- **The guest's addresses.** macOS's allocator reserves 12 GB at a place it picks for every process between
+  0x7000000000 and 0x8000000000, where the image (0x7100000000), the import area and the sdk (0x7500000000) go: about
+  every second start it was in the way. `plat_guest_space` reserves the whole range first thing and, when it is taken,
+  starts the program again in place (`execv`, some milliseconds a try).
+- **16 KB pages.** The guest's pages are 4 KB: `plat_mprotect` gives access to every host page a range touches and takes
+  it only from those it covers whole.
+- **Write watch.** No userfaultfd: a watched region (the game's heap) is read-only until written, and the fault handler
+  notes the page (`ww_signal` in `plat_posix.c`). Without it every texture was hashed on every use: 13-19 ms a frame
+  and 45 fps in the same scenes (`WT_WW=0` gives that state back).
+- **The largest shaders.** The translator keeps every register in a variable, MoltenVK writes the module out as Metal
+  source as it stands, and Apple's Metal compiler gave up on the two largest fragment stages (535 KB of SPIR-V, 734,000
+  lines of Metal: `XPC_ERROR_CONNECTION_INTERRUPTED`, "THE DRIVER REFUSED A WHOLE PIPELINE"). They are the scene's
+  lighting pass: 18,000 draws were left out in ten minutes and the world was black but for particles and light shafts,
+  which a side-by-side with the Linux build's pictures of the same scripted run showed (RX 9070 XT, RADV). Modules of
+  128 KB and more now go through SPIRV-Tools' optimizer first (`vk_glslang_shim.c`, macOS only; `WT_VK_SPVOPT`): the
+  same stage is 38,000 lines and compiles in 0.8 s, nothing is refused, and the pictures match.
+- **Portability features.** MoltenVK's `VK_KHR_portability_subset` features (view swizzles, comparison samplers set per
+  use, the samplers' LOD bias) are off unless asked for: asked for now, as every other supported feature is
+  (`vkd_device_info`). The validation layer (Homebrew's `vulkan-validationlayers`, `WT_VK_VALIDATE=1`) named them;
+  what it still names there: "Metal does not support disabling primitive restart" (a draw without restart whose
+  indices hold 0xFFFF would break).
+- **Shuffles in tessellation evaluation stages.** Metal has subgroup operations in fragment, compute and tessellation
+  control stages only; MoltenVK refused the evaluation stages whose code has a warp shuffle ("Subgroup builtins are
+  not available in this type of function"), two pipelines in Shibuya with 135,000 draws left out in 200 s. Where the
+  device's `subgroupSupportedStages` lacks a vertex or tessellation stage, the translator now writes it as a warp of
+  one lane (`MxIn.lone_lane`: a shuffle gives the lane's own value, a vote its own predicate; such stages hash apart,
+  every other stage's text and hash are unchanged). Nothing is refused in Shibuya now; the tessellated objects'
+  picture was not compared.
+- **App Nap.** A program with a hidden or covered window and no sound has its timers held back by macOS: the refresh
+  clock's thread woke up to 100 ms late (thousands of "refreshes slept through"), 24 fps in the Shibuya fight, in test
+  runs with `WT_SHOW=0 WT_AUDIO_MUTE=1`. `display.c` now holds a latency-critical activity for the whole run
+  (`no_app_nap`): 60.0 fps and 0 refreshes slept through in the same run.
+- Fibers are a context switch of our own (ucontext is deprecated there); thread ids, timed waits, the memory map,
+  `/proc/self/exe`, random numbers, the library names and the system font stand-in (Arial Unicode) have their macOS forms.
+
+**Shibuya street fight** (the bench's scene and inputs, `tools/wtbuild/src/perf_bench.rs`, with a save copied from
+the Linux PC; 1600x900): 60.0 fps, 1 % low 51-53, p99 18.9-19.5 ms, render thread 7.6 ms a frame (3.4 of it waiting
+for the GPU; the Linux PC's RX 9070 XT run of the scene: 59.5 fps, 1 % low 48.8, 6.7 ms and 1.35). With
+`frame_rate = 120` it runs at 109 fps on average (the slowest 300 frames 83 fps; the Linux PC's 120 run: 104), and the
+prologue's scenes at 117: the Mac has about that much room at 60. What was tried against the render thread's GPU waits
+and for the game's threads, 150 s runs of the prologue scene at the 120 target, each within the runs' own spread
+(116.7-117.4 fps): `WT_OBJ_LOCKFREE=1` (the lock-free object look-up of `os_threads.c`),
+`MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0`, the wider `nobj` table below. MoltenVK lacks `drawIndirectCount`, so counts
+compute wrote are read on the CPU there (a wait each); KosmicKrisp has it and waited longer.
+
+**120 fps in the fight (2026-11-12).** `frame_rate = 120`, the same scene, 150 s runs, the fight's frames (4200 on):
+109.8 fps on average before (the slowest 300 frames 83), **119.8 now** (the slowest 300 frames 113.5, the first of the
+fight; all others 119.6-120.0); a save of the installed game on the Linux PC (a cutscene, then a fight) 110.9 -> 119.8.
+The render thread's replay went from 6.8 to 2.7 ms a frame, its waits for the GPU from 3.7 to 0.1. A `sample` of the
+fight showed the game's thread waiting 37 % of a frame for its fence and the render thread 27 % in `vkWaitForFences`:
+- **A stand-in for `drawIndirectCount`** (`nvn_vk_draw.c` `gce_*`; MoltenVK has none, Metal has no such draw). B3 culls
+  on the GPU: about 700 indirect draws a frame, each with a count of 0 or 1 a compute dispatch wrote. Reading the first
+  count on the CPU submitted the frame so far and waited for all the GPU had queued. Now the record goes into the ring
+  and is drawn with `vkCmdDraw(Indexed)Indirect`; one compute dispatch in the command buffer submitted just before
+  (`up_cmd`) zeroes the instance count of every record at or past its count. What writes a count has to be in an earlier
+  command buffer, so a count draw after a dispatch or a storing draw of the same one submits first (no wait). Records
+  compute wrote with a fixed count are read by the GPU as on the other systems (they waited too). 109.8 -> 116.0 fps.
+  `WT_VK_GPUCOUNT=2` takes this path on a device that has the real call; `=0` reads on the CPU as before.
+- **The submission a storing draw is in** (every system). A compute buffer a draw writes (B3's light lists: two of
+  130 KB a frame) had the batch's last submission as its writer, so landing it in the next frame, because the game had
+  written into its range, waited for the whole previous frame on the GPU. `draw_prepare` now names the command buffer the
+  draw is recorded in. 116.0 -> 118.7 fps, the waits 0.84 -> 0.04 ms a frame.
+- **`MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0`** is set at start unless the variable is there already (`display.c`):
+  MoltenVK makes the Metal calls of a command buffer when it is submitted, 1.9 ms a frame of the render thread; with this
+  on a thread of its own. 118.7 -> 119.8 fps, the game's wait for its tick 4.4 -> 6.9 ms a frame. It made no difference
+  while the waits above were there. The log's frame times (taken where the replay ends) spread more with it (1 % low
+  80 against 102); the presents are held for their tick as before: 12 of 12,631 frames came late in 120 s (125 with
+  synchronous submits). Nobody looked at it on a 120 Hz display: this Mac's is 60 Hz and the runs had a hidden window.
+- Tried and left out: `MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=1` (the game stops making frames when the fight starts),
+  allocated descriptor sets instead of pushed ones (no gain), answering the game's fence wait once the replay is submitted
+  (+2 fps; the game may read what the GPU wrote after its fence).
+- At 60: 60.0 fps as before, the render thread 7.5 -> 2.9 ms a frame. Validation layer, 90 s of the fight: no error.
+  `display_report` prints the held and late presents also without a measured vblank.
+
+**Metal's shader compiles, ahead (2026-11-12; not played by hand with it yet).** A hand run
+of a fight on a save from the Linux PC: 104 holds of the render thread, 8.3 s in all, the longest 340 ms, 98 of them a
+pipeline made at its first draw ("significant stutter when new effects show up"). Where the time goes, the Shibuya
+fight with empty caches (no `pipes.bin`, Metal's own cache in `$(getconf DARWIN_USER_CACHE_DIR)/com.apple.metal` moved
+away; `WT_VK_HOLDLOG=1`): a pipeline whose fragment stage Metal had not compiled 139 ms (mean of 138), one whose
+fragment stage it had compiled for another pipeline 15 ms (58). So `warm_main` (`nvn_vk_m4.c`, macOS; `WT_VK_WARM=0`
+off, `=2` again) makes one pipeline with every fragment stage record of the cache, after the preparation, on one thread
+while the game runs, and destroys it; a marker `compiled4_v..._<macOS build>_...txt` in the cache folder says it is
+done. Every stage is compiled for five passes (`g_warm_pass`), the ones B3 draws with most (529 of the 704 pipelines
+this Mac had recorded): opaque, depth only, blended, opaque without alpha, added.
+- The fight as a first run (no `pipes.bin`), by what was compiled ahead; holds in all, and a pipeline with a new
+  fragment stage and a vertex stage seen before:
+
+  | compiled ahead | holds | new fragment stage, mean | pipelines over 60 ms |
+  |---|---|---|---|
+  | nothing | 20.6 s | 137 ms | 104 of 198 |
+  | one pass of eight RGBA8 attachments | 8.7 s | 45 ms | 57 of 229 |
+  | that and a depth-only pass | 7.4 s | 39 ms | 37 of 214 |
+  | the opaque pass of the game and depth only | 6.1 s | 19 ms | 12 of 224 |
+  | the five passes | 5.7 s | 17 ms | 11 of 225 |
+  | everything (every pipeline of the fight in Metal's cache) | 1.8 s | 9 ms | 2 of 222 |
+
+  The first three rows compiled every record of the cache; the last two before "everything" only the 173 fragment
+  stages the fight uses (the same result in a minute instead of an hour). The longest hold 1,025 -> about 300 ms.
+- Two things are compiled: the TEXT (160 ms a stage; MoltenVK leaves the colour output out of it in a pass without
+  colour attachment, hence the depth-only pass: with both, every fragment text of the fight, 122 with a colour output
+  and 26 without, was byte for byte one compiled ahead, `MVK_CONFIG_SHADER_DUMP_DIR`), and after it Metal's code
+  generation, which is made anew for another attachment format or blend state (43 ms a stage and pass) and partly for
+  another vertex stage. What is left at a first use is that part: about 25 ms a pipeline against 9 when all is cached.
+- Vertex stages ahead (a depth-only pipeline of each): 20 ms each, no shorter holds; left out.
+- It takes 7,662 records (this Mac's cache, several scales and settings) x 5 passes; a cache of one setting has about
+  half. A run cut short starts again and finds its first part in Metal's cache (13 ms a compile). While it runs, a
+  draw's own compile can stand behind one of these. Measured: the two texts of the 7,662 from empty 49 minutes; the five
+  passes with those texts already in Metal's cache 23 minutes (three more passes: about 35 ms a stage each), so about
+  an hour from empty for this cache. Metal's cache afterwards: 1.2 GB.
+- Why one thread: Metal compiles one text at a time whatever the number of threads asking (13 workers: 880 ms each,
+  `MTLCompilerService` on 1.2 cores; `MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION=1` changed nothing). Several
+  processes do compile at once (12: 246 s for the 7,662), but each keeps its results in a file of its own
+  (`libraries1.data` ...) and a lone process afterwards compiled everything again.
+- Tried and left out: compiling a fragment stage when a worker makes it (the game hands over 3,750 before the first
+  fight and draws with about 200; 703 were done by then and the draws' own compiles stood behind them: 28.8 s of holds).
+- `shader_wait = skip` works there as elsewhere (near a fight a draw whose pipeline is not ready is left out): the
+  fight with empty caches 108.0 fps on average against 70.7, 7 frames over 20 ms against 16, 1,663 frames with
+  something left out. Not the default.
+- Not checked: the game started from `Witch Time.app` (Metal keeps a cache per program; the marker is per cache folder),
+  Linux and Windows builds of this change (the code is off there unless `WT_VK_WARM=1`).
+
+**A native Metal renderer: measured, not built.** The renderer speaks Vulkan (`nvn_vk*.c`, 1.2 MB of C, and the shader
+translator's GLSL to SPIR-V); a Metal back end would be a third renderer beside it. What it could win was measured
+instead, in the prologue's 3D scenes at 60 fps (`sample`, 8 s, every thread; the game's own thread is the busy one):
+
+| where the CPU time went | share of all busy time |
+|---|---|
+| the game's lifted code | 66 % (its main thread busy 93 % of the time) |
+| the runtime (ours) | 16 % |
+| Apple's Metal and GPU driver | 16 % |
+| MoltenVK's own code | 2 % |
+
+The render thread was busy 18 % of the time (runtime 8, Metal 6, MoltenVK 4). So the layer a native renderer would
+remove costs about 2 % of the CPU work and none of the frame time: the frame is bound by the game's thread, and the
+Metal driver's share stays whatever calls it. Shader and pipeline compilation (the first-run preparation, the holds of
+a first use: 30 holds, 4.0 s in all in a 560 s run) is Apple's Metal compiler either way. The same run on **Mesa's
+KosmicKrisp** (the other Vulkan driver on Metal, Homebrew's `mesa`, `VK_DRIVER_FILES=...kosmickrisp_mesa_icd...`) also
+ran 400 s with 0 failed calls, but slower: 50-54 fps in scenes MoltenVK holds at 60, and it has no pipeline libraries
+or dynamic vertex input either. With both installed the loader lists the GPU twice: `nvn_vk_init` takes MoltenVK
+(`gpu = <number>` in graphics.ini picks the other).
+
+**Launcher** (`launcher/`, 2026-11-11): builds with Homebrew's `sdl3` and `freetype`; its screens are drawn with Metal
+(SDL's GPU API has no Vulkan there), and Play starts the game as a program of its own, as on Windows.
+`witch-time --play` was run: it starts the game, writes `build/run/witch-time-game.log` and ends with it. The build
+also makes `build/Witch Time.app` (the same program in a bundle, with the icon) for Finder and the Dock. The texture
+conversion after a build is skipped there (the GPU reads ASTC). Its screens were not looked at: this session could not
+take pictures of the desktop.
+
+Open there:
+
+- **Not played by hand**: no visible window and no controller were tried. Sound goes out through SDL's CoreAudio
+  stream (252 of 300 s with sound in the log) but nobody listened to it. Controllers go through SDL's macOS drivers
+  from the game's own threads, untried.
+- Stopping a run while it loads crashed in two places, both fixed: `vkd_shutdown` read the vertex stream table before
+  its first use had made it (any system), and the panel's shutdown submitted commands recorded for images already
+  destroyed, which MoltenVK encodes at the submit (now submitted before the images go).
+- No release: no prebuilt runtime, no bundled compiler (Apple's linker wants the SDK for `game.dylib`), and the `.app`
+  only works inside `build/`. The launcher's screens, its Build button and its folder dialog were not tried by hand.
+- `shortcut:` a protection the guest sets inside the watched heap is lost at the first write there; `kill -USR1` stack
+  dumps, `WT_LPROF` and the per-thread CPU times of the frame-rate line are Linux only; converted BC7 textures
+  (`wtbuild textures`) were not made or measured (the GPU has ASTC).
+
+## Debug commands (2026-11-14; a test aid)
+
+The game has no debug menu (docs/RE_NOTES.md section 11), so the game library takes commands from a file: `WT_DEBUG=<file>`. The
+file is read and deleted whenever it appears (checked every 8 frames, on the game's thread), one command a line, each answered in the
+log with `debug:`. Without the variable nothing runs.
+
+| command | does |
+|---|---|
+| `phase <sub-phase>` | goes to a phase from anywhere, the title included: `phase p9a0_training`, `phase p120_ShibuyaScramble`, `phase pc20_ChapterSelect` (`phase <number> <sub-phase>` for a name that does not start with its phase) |
+| `spawn <object> [n] [x y z]` | n of an object (`em0010`, or `20010`) at the player plus x y z (default 0 0 3), once its files are loaded |
+| `effect <n> [object] [x y z]` | plays effect n of the common effect file, or of a loaded object's (`effect 12 wp1090`), on the player |
+| `pad <bits> [frames]` | holds player 1's buttons (hex, the game's bits: 10 A, 20 B, 40 X, 80 Y, 100 Plus) for 8 frames, in gameplay and menus |
+| `pos`, `warp <x> <y> <z>` | the player's position |
+| `phases`, `objects [prefix]` | lists the sub-phase names main holds, and the object classes (`objects em`) |
+
+Run on Linux (RADV, hidden and muted, a copy of the save): from the title, `phase p9a0_training` loaded the training room, `pad 20`
+closed its tutorial, `spawn em0010 2` made two enemies that attacked; `effect 741`, `599`, `55`, `12 wp1090` and `60 wp1090` drew
+their effects and `effect 3 em0010` (file not loaded) answered "not played"; `phase p120_ShibuyaScramble` then loaded Shibuya, where
+`spawn em0030 3` made three. Not tried: a sub-phase in the middle of a chapter that expects the state of the one before it, objects
+other than those two enemies, Windows. A spawned enemy is in no verse, so a fight's end does not wait for it.
 
 ## Next blockers (most urgent first)
 
@@ -1896,9 +2772,11 @@ Camera (right stick): confirmed working by hand on a real pad (2026-10-24); no w
   same texel size as the shader's typed format (else logged as missing).
 - Movies (FFmpeg): packets of a selected track read ahead of time wait in a queue of 512; past that the oldest is dropped
   (`shortcut:` in `nnmovie_mf.c`).
+- HDR (`nvn_vk_draw.c`): Windows is not asked for the monitor's peak (`hdr_peak = auto` is 1000 there); the values above
+  white pass through the game's R11G11B10F target (6 bits of mantissa).
 - Indirect draws are read on the CPU (one Vulkan draw per record) unless compute wrote their count or records in this batch
-  (then `vkCmdDraw*Indirect*`, "The render thread and the GPU overlap"); a count with more than one record read on the CPU,
-  and indirect dispatches, still cost a submit and a wait.
+  (then `vkCmdDraw*Indirect*`, "The render thread and the GPU overlap"); a count whose records past it name indices outside
+  the index buffer, and indirect dispatches, still cost a submit and a wait.
 - Storage writes of a vertex / fragment stage are made visible at the end of the pass (a barrier), not between draws of the
   same pass (as on NVN without an explicit barrier).
 - Tessellation: a tessellated pipeline is made on the render thread at its first draw (one hitch; the driver's pipeline

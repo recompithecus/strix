@@ -55,11 +55,295 @@ static void presence_tick(Ctx *c) {
     game_presence[2] = verse >= 0 && (uint64_t)verse < count && *(const int *)(record + 2248) != 15 ? *(const int *)(record + 68) + 1 : 0;      /* 15: over */
     game_presence[3] = *(int *)(uintptr_t)0x7104dbb128ull;
 }
+/* [witchtime] Recomp Achievements (docs/RE_NOTES.md section 12, docs/ACHIEVEMENTS.md): story chapter clears,
+ * difficulty completion, Platinum & Infinite Climax Pure Platinum mastery, secret bosses (Golem, Rodin),
+ * Witch Trials 1-3, and weapon/demon unlocks (ids 1..50). Chapter-record commits (f_7100b2a6c0, f_7100b2c740)
+ * and weapon/demon unlocks (f_7100b2cf90, f_7100b2d050) evaluate milestones live; achieve_tick also polls save
+ * state so loaded saves report earlier unlocks and un-relifted builds still report unlocks. */
+#include "achievements.h"
+B3_FN void f_7100b29be0(Ctx *c);                             /* (w0 diff, w1 chapter, x2 out[10], x3 out_ok) -> w0 1 if cleared */
+B3_FN void f_7100b2a6c0(Ctx *c);                             /* commits a normal chapter's clear record & medal to save_obj */
+B3_FN void f_7100b2c740(Ctx *c);                             /* commits a side chapter's clear record & medal to save_obj */
+B3_FN void f_7100b2cf90(Ctx *c);                             /* (w0 id, w1 on): set/clear owned weapon bit in save_obj + 6492 */
+B3_FN void f_7100b2d050(Ctx *c);                             /* (w0 id, w1 on): set/clear owned Infernal Demon bit in save_obj + 6496 */
+static uint64_t g_ach_ms_seen, g_ach_ms_sent;
+static int g_ach_defined, g_ach_casual_debug, g_ach_env = -1;
+static int ach_active(void) {
+    if (!host.ach_event) return 0;
+    if (g_ach_env < 0) { const char *e = getenv("RL_SESSION"); g_ach_env = e && e[0]; }
+    return g_ach_env;
+}
+static void achieve_casual_debug(void) {
+    if (g_ach_casual_debug || !ach_active()) return;
+    g_ach_casual_debug = 1;
+    host.ach_event(ACH_EV_CASUAL, 0, "debug", NULL, 0);
+}
+static void achieve_define_all(void) {
+    host.ach_event(ACH_EV_READY, 0, NULL, NULL, 0);
+    g_ach_defined = 1;
+}
+static int8_t achieve_query_medal(Ctx *c, uint32_t diff, uint32_t ch) {
+    uint32_t rec[10] = {0xffffffffu, 0xffffffffu, 0, 0, 0, 0, 0xffffffffu, 0x7fffffffu, 0, 0};
+    uint32_t ok = 1;
+    Ctx t = *c;
+    t.x[0] = diff;
+    t.x[1] = ch;
+    t.x[2] = (uint64_t)(uintptr_t)rec;
+    t.x[3] = (uint64_t)(uintptr_t)&ok;
+    f_7100b29be0(&t);
+    return ((uint32_t)t.x[0] && ok && rec[3] <= 6u) ? (int8_t)rec[3] : (int8_t)-1;
+}
+static void achieve_eval_milestones(Ctx *c, int live) {
+    if (!ach_active() || !g_ach_defined || !f_7100b29be0) return;
+    uint64_t save_obj = *(const uint64_t *)(uintptr_t)0x710249c4f0ull;
+    if (!save_obj || !*(const uint64_t *)(uintptr_t)0x710249c728ull) return;
+    WtAchSnapshot snap;
+    memset(&snap, 0, sizeof snap);
+    for (uint32_t i = 0; i < WT_ACH_STORY_CHAPTERS; i++)
+        for (uint32_t d = 0; d < 4; d++)
+            snap.story[i][d] = achieve_query_medal(c, d, wt_ach_story_chapters[i]);
+    for (uint32_t d = 0; d < 4; d++)
+        if (achieve_query_medal(c, d, WT_ACH_CH_GOLEM) >= 0) { snap.golem_cleared = 1; break; }
+    snap.rodin_cleared = achieve_query_medal(c, 3u, WT_ACH_CH_RODIN) >= 0;
+    snap.witch_trial_cleared[0] = achieve_query_medal(c, 1u, WT_ACH_CH_WITCH_TRIAL_1) >= 0;
+    snap.witch_trial_cleared[1] = achieve_query_medal(c, 2u, WT_ACH_CH_WITCH_TRIAL_2) >= 0;
+    snap.witch_trial_cleared[2] = achieve_query_medal(c, 3u, WT_ACH_CH_WITCH_TRIAL_3) >= 0;
+    snap.weapons_mask = *(const uint32_t *)(uintptr_t)(save_obj + 6492ull);
+    snap.demons_mask = *(const uint32_t *)(uintptr_t)(save_obj + 6496ull);
+    uint64_t mask = wt_ach_eval(&snap);
+    uint64_t added = mask & ~g_ach_ms_seen;
+    if (added) {
+        uint32_t n_new = (uint32_t)__builtin_popcountll(added);
+        for (uint32_t i = 0; i < WT_ACH_COUNT; i++) {
+            uint64_t bit = 1ull << i;
+            if ((added & bit) && !(g_ach_ms_sent & bit)) {
+                g_ach_ms_sent |= bit;
+                if (live) host.ach_event(ACH_EV_UNLOCK, WT_ACH_BASE + i, NULL, NULL, 0);
+                else host.ach_event(ACH_EV_BITFIELD, WT_ACH_BASE + i, NULL, NULL, n_new);
+            }
+        }
+    }
+    g_ach_ms_seen = mask;
+}
+void h_chapter_record_save(Ctx *c) {
+    f_7100b2a6c0(c);
+    achieve_eval_milestones(c, 1);
+}
+void h_side_chapter_record_save(Ctx *c) {
+    f_7100b2c740(c);
+    achieve_eval_milestones(c, 1);
+}
+void h_weapon_unlock(Ctx *c) {
+    uint32_t on = (uint32_t)c->x[1];
+    uint64_t save_obj = *(const uint64_t *)(uintptr_t)0x710249c4f0ull;
+    uint32_t before = save_obj ? *(const uint32_t *)(uintptr_t)(save_obj + 6492ull) : 0u;
+    f_7100b2cf90(c);
+    if (on && save_obj && *(const uint32_t *)(uintptr_t)(save_obj + 6492ull) != before)
+        achieve_eval_milestones(c, 1);
+}
+void h_demon_unlock(Ctx *c) {
+    uint32_t on = (uint32_t)c->x[1];
+    uint64_t save_obj = *(const uint64_t *)(uintptr_t)0x710249c4f0ull;
+    uint32_t before = save_obj ? *(const uint32_t *)(uintptr_t)(save_obj + 6496ull) : 0u;
+    f_7100b2d050(c);
+    if (on && save_obj && *(const uint32_t *)(uintptr_t)(save_obj + 6496ull) != before)
+        achieve_eval_milestones(c, 1);
+}
+static void achieve_tick(Ctx *c) {
+    static unsigned tick_frame;
+    if (!ach_active()) return;
+    unsigned f = tick_frame++;
+    if (!g_ach_defined) achieve_define_all();
+    if ((f & 63) == 0) achieve_eval_milestones(c, 0);
+    host.ach_event(ACH_EV_FRAME, 0, NULL, NULL, 0);
+}
+/* [witchtime] Debug commands, TEST ONLY (docs/RE_NOTES.md section 11; the game ships no debug menu). WT_DEBUG=<file>: the file is
+ * read and deleted whenever it appears, one command a line, each answered on stdout with "debug:":
+ *   phase <sub-phase>            go to a phase by its sub-phase's name (p9a0_training, pc20_ChapterSelect; "phases" lists them)
+ *   phase <number> <sub-phase>   the same for a name that does not start with its phase's number
+ *   spawn <object> [n] [x y z]   n of an object (em0010, or 20010) at the player plus x y z (default 0 0 3), once its files are loaded
+ *   effect <n> [object] [x y z]  play effect n (599 or 0x257) of the common effect file, or of a loaded object's (wp1090: effect/wp1090.eff),
+ *                                on the player, x y z away from it
+ *   pos / warp <x> <y> <z>       the player's position
+ *   pad <bits> [frames]          hold player 1's buttons (hex, the game's bits of RE_NOTES section 9: 10 A, 20 B, 100 Plus) for 8 frames
+ *   phases / objects [prefix]    the sub-phase names in main / the object classes (objects em)
+ * Runs on the game's thread, in the frame's empty call (h_rebind_pads). */
+#include "debug_cmd.h"
+B3_FN void f_710066f464(Ctx *c);                             /* (x0 flow, w1 phase, x2 sub-phase, w3 0, w4 0, w5 -1 = the fade): go to a phase */
+B3_FN void f_710081bca8(Ctx *c);                             /* (x0 files, w1 object, 0, 0, w4 -1, 0): ask for an object's files */
+B3_FN void f_710081baf4(Ctx *c);                             /* (x0 files, w1 object, 0) -> 1 once they are loaded */
+B3_FN void f_71006421c8(Ctx *c);                             /* (x0 scene, x1 name, w2 object, x3 0) -> the entity, its object at +0x60 */
+B3_FN void f_710074d490(Ctx *c);                             /* (0, 0) -> the player's object; an object's position is 4 floats at +0x50 */
+B3_FN void f_7100b90954(Ctx *c);                             /* (x0 an effect's parameters): the defaults; +0x70 its place (4 floats), +0xa8 its parents */
+B3_FN void f_7100b8fd44(Ctx *c);                             /* (x0 parameters, x1 entity, w2 0xff): the entity the effect hangs on */
+B3_FN void f_7100b8f970(Ctx *c);                             /* (x0 {u32 2, u32 object}: whose effect file, w1 number, x2 a 4x4 scale, x3 parameters): play it */
+static float *debug_player_pos(Ctx *c) {
+    c->x[0] = c->x[1] = 0; f_710074d490(c);
+    return c->x[0] ? (float *)(uintptr_t)(c->x[0] + 0x50) : NULL;
+}
+static struct { unsigned id; int n, age; float at[3]; char name[8]; } g_debug_spawn[16];
+static void debug_spawns(Ctx *c) {
+    for (int i = 0; i < 16; i++) {
+        if (!g_debug_spawn[i].id) continue;
+        unsigned id = g_debug_spawn[i].id;
+        c->x[0] = 0x7104d728f0ull; c->x[1] = id; c->x[2] = 0; f_710081baf4(c);
+        if (!(uint32_t)c->x[0]) {
+            if (++g_debug_spawn[i].age > 1800) { printf("debug: spawn %s: its files did not load\n", g_debug_spawn[i].name); g_debug_spawn[i].id = 0; }
+            continue;
+        }
+        float *p = debug_player_pos(c);
+        int made = 0;
+        for (int k = 0; p && k < g_debug_spawn[i].n; k++) {
+            c->x[0] = 0x71024c1dc0ull; c->x[1] = (uint64_t)(uintptr_t)g_debug_spawn[i].name; c->x[2] = id; c->x[3] = 0; f_71006421c8(c);
+            uint64_t obj = c->x[0] ? *(uint64_t *)(uintptr_t)(c->x[0] + 0x60) : 0;
+            if (!obj) break;
+            float *q = (float *)(uintptr_t)(obj + 0x50);
+            for (int a = 0; a < 3; a++) q[a] = p[a] + g_debug_spawn[i].at[a] + (a == 0 ? 1.5f * k : 0);       /* a row along x */
+            made++;
+        }
+        printf("debug: spawn %s: %d of %d made%s\n", g_debug_spawn[i].name, made, g_debug_spawn[i].n, p ? "" : " (no player here)");
+        g_debug_spawn[i].id = 0;
+    }
+}
+static uint32_t g_debug_pad, g_debug_pad_edge[2];            /* what "pad" holds, and its first frame's presses: gameplay's copies, the menus' */
+static int g_debug_pad_frames;
+static void debug_pad(uint64_t copy, int menus) {            /* a pad's copy: +0 held, +4 pressed */
+    uint32_t *w = (uint32_t *)(uintptr_t)copy;
+    w[0] |= g_debug_pad; w[1] |= g_debug_pad_edge[menus];
+}
+static void debug_command(Ctx *c, char *line) {
+    char a[64] = "", b[64] = "";
+    float v[3] = {0, 0, 3};
+    int n = 1, words = sscanf(line, "%*s %63s %63s", a, b);
+    if (!strncmp(line, "phases", 6)) {                       /* main's .rodata strings (0x7101324000 .. 0x7101b4f000) that look like one */
+        for (const char *s = (const char *)(uintptr_t)0x7101324000ull, *end = (const char *)(uintptr_t)0x7101b4f000ull; s < end; s++)
+            if (s[-1] == 0 && s[0] == 'p' && dbg_phase_of(s) >= 0x100 && (s[4] == '_' || (s[4] >= 'A' && s[4] <= 'Z')) && strlen(s) < 32) printf("debug: phase %s\n", s);
+    } else if (!strncmp(line, "phase", 5) && words >= 1) {
+        const char *name = words == 2 ? b : a;
+        int phase = words == 2 ? (int)strtol(a, NULL, 16) : dbg_phase_of(a);
+        if (phase < 0) { printf("debug: phase: %s does not start with a phase number\n", a); return; }
+        achieve_casual_debug();
+        c->x[0] = 0x71024c2220ull; c->x[1] = (uint32_t)phase; c->x[2] = (uint64_t)(uintptr_t)name; c->x[3] = c->x[4] = 0; c->x[5] = 0xffffffffull;
+        f_710066f464(c);
+        printf("debug: phase %x %s asked for\n", phase, name);
+    } else if (!strncmp(line, "spawn", 5) && words >= 1) {
+        unsigned id = dbg_obj_id(a);
+        int slot = 0;
+        sscanf(line, "%*s %*s %d %f %f %f", &n, &v[0], &v[1], &v[2]);
+        while (slot < 16 && g_debug_spawn[slot].id) slot++;
+        if (!id || slot == 16 || n < 1 || n > 32) { printf("debug: spawn: %s\n", !id ? "not an object (em0010 or 20010)" : slot == 16 ? "16 are waiting already" : "1 to 32 at a time"); return; }
+        achieve_casual_debug();
+        c->x[0] = 0x7104d728f0ull; c->x[1] = id; c->x[2] = c->x[3] = c->x[5] = 0; c->x[4] = 0xffffffffull; f_710081bca8(c);
+        g_debug_spawn[slot].id = id; g_debug_spawn[slot].n = n; g_debug_spawn[slot].age = 0; memcpy(g_debug_spawn[slot].at, v, sizeof v);
+        snprintf(g_debug_spawn[slot].name, sizeof g_debug_spawn[slot].name, "%.7s", a);
+        printf("debug: spawn %s (%x): files asked for\n", a, id);
+    } else if (!strncmp(line, "effect", 6) && words >= 1) {
+        c->x[0] = c->x[1] = 0; f_710074d490(c);
+        uint64_t pl = c->x[0], entity = pl ? *(uint64_t *)(uintptr_t)(pl + 0x12e0) : 0;
+        if (!entity) { printf("debug: effect: no player here\n"); return; }
+        achieve_casual_debug();
+        static _Alignas(16) uint8_t par[0x400];                /* the game's own are 0x130 on its stack */
+        _Alignas(16) float scale[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, at[4] = {0, 0, 0, 1};
+        uint32_t key[2] = {dbg_obj_id(b) ? 2 : 1, dbg_obj_id(b)};       /* {1, 0}: the file every scene has */
+        sscanf(line, dbg_obj_id(b) ? "%*s %*s %*s %f %f %f" : "%*s %*s %f %f %f", &at[0], &at[1], &at[2]);
+        c->x[0] = (uint64_t)(uintptr_t)par; f_7100b90954(c);
+        c->x[0] = (uint64_t)(uintptr_t)par; c->x[1] = entity; c->x[2] = 0xff; f_7100b8fd44(c);
+        memcpy(par + 0x70, at, sizeof at);
+        c->x[0] = (uint64_t)(uintptr_t)key; c->x[1] = (uint32_t)strtol(a, NULL, 0); c->x[2] = (uint64_t)(uintptr_t)scale; c->x[3] = (uint64_t)(uintptr_t)par;
+        f_7100b8f970(c);
+        printf("debug: effect %ld of %s: %s\n", strtol(a, NULL, 0), key[1] ? b : "the common file", (uint32_t)c->x[0] ? "played" : "not played (no such effect, or its file is not loaded)");
+    } else if (!strncmp(line, "pad", 3) && words >= 1) {
+        achieve_casual_debug();
+        g_debug_pad_edge[0] = g_debug_pad_edge[1] = g_debug_pad = (uint32_t)strtoul(a, NULL, 16); g_debug_pad_frames = words == 2 && atoi(b) > 0 ? atoi(b) : 8;
+        printf("debug: pad %x for %d frames\n", g_debug_pad, g_debug_pad_frames);
+    } else if (!strncmp(line, "pos", 3) || !strncmp(line, "warp", 4)) {
+        float *p = debug_player_pos(c);
+        if (p && line[0] == 'w' && sscanf(line, "%*s %f %f %f", &v[0], &v[1], &v[2]) == 3) { achieve_casual_debug(); memcpy(p, v, sizeof v); }
+        if (p) printf("debug: player at %.2f %.2f %.2f\n", p[0], p[1], p[2]); else printf("debug: no player here\n");
+    } else if (!strncmp(line, "objects", 7)) {               /* the game's class table: 1694 x {u32 object, fn, kind, name} */
+        for (int i = 0; i < 1694; i++) {
+            const uint64_t *row = (const uint64_t *)(uintptr_t)(0x7101bb7338ull + 32ull * i);
+            unsigned id = (uint32_t)row[0];
+            char name[8];
+            snprintf(name, sizeof name, "%s%04x", id >> 16 == 1 ? "pl" : id >> 16 == 2 ? "em" : id >> 16 == 3 ? "wp" : id >> 16 == 4 ? "et" : id >> 16 == 6 ? "es" : id >> 16 == 7 ? "it" : id >> 16 == 0xc ? "bg" : id >> 16 == 0xd ? "bm" : id >> 16 == 0xe ? "bh" : id >> 16 == 0xf ? "ba" : "??", id & 0xffff);
+            if (!a[0] || !strncmp(name, a, strlen(a))) printf("debug: object %s %x %s\n", name, id, (const char *)(uintptr_t)row[3]);
+        }
+    } else printf("debug: unknown command: %s\n", line);
+}
+static void debug_tick(Ctx *c) {
+    static const char *path;
+    static int on = -1;
+    static unsigned frame;
+    if (on < 0) { path = getenv("WT_DEBUG"); on = path && path[0]; if (on) printf("debug: commands from %s\n", path); }
+    if (!on) return;
+    if (g_debug_pad) {                                       /* the copies gameplay reads; the menus' copy is made later (h_rebind_menu_pads) */
+        debug_pad(0x7104d8f338ull, 0); debug_pad(0x7104d8f418ull, 0); debug_pad(0x7104d8f5d8ull, 0);
+        g_debug_pad_edge[0] = 0;
+        if (--g_debug_pad_frames <= 0) g_debug_pad = 0;
+    }
+    debug_spawns(c);
+    if (frame++ & 7) return;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char lines[32][160];
+    int count = 0;
+    while (count < 32 && fgets(lines[count], sizeof lines[0], f)) { lines[count][strcspn(lines[count], "\r\n")] = 0; if (lines[count][0]) count++; }
+    fclose(f); remove(path);
+    for (int i = 0; i < count; i++) debug_command(c, lines[i]);
+    fflush(stdout);
+}
+/* [witchtime] Built-in mod: infinite enemy HP in the training room (issue #214, runtime/training_mod.h).
+ * Set by nnfs.c from config/mods.ini ([mods] training-infinite-hp = on) or WT_TRAINING_INF_HP=1. */
+#include "training_mod.h"
+__declspec(dllexport) volatile int game_training_inf_hp;
+static void training_inf_hp_tick(Ctx *c) {
+    if (!game_training_inf_hp) return;
+    if (!wt_is_training_room(rd32(WT_ADDR_PHASE), rd32(WT_ADDR_PHASE + 4))) return;
+    uint64_t em_type = rd64(WT_ADDR_EMBASE_RTTI_GOT);
+    if (!em_type) return;
+    uint64_t node = rd64(WT_ADDR_SCENE + 112), end = rd64(WT_ADDR_SCENE + 120);
+    for (int lim = 0; node && node != end && lim < 4096; node = rd64(node + 16), lim++) {
+        uint64_t ent = rd64(node);
+        if (!ent) continue;
+        uint8_t ent_flags = rd8(ent + WT_ENT_FLAGS_OFF);
+        if (ent_flags & 3u) continue;
+        uint64_t obj = rd64(ent + WT_ENT_OBJ_OFF);
+        if (!obj) continue;
+        uint64_t vt = rd64(obj);
+        if (!vt) continue;
+        uint64_t get_rtti = rd64(vt + WT_VT_GET_RTTI_OFF);
+        if (!get_rtti) continue;
+        Ctx t = *c;
+        t.x[0] = obj;
+        call_indirect(&t, get_rtti);
+        uint64_t rtti = t.x[0];
+        int is_em = 0;
+        for (int depth = 0; rtti && depth < 16; depth++) {
+            if (rtti == em_type) { is_em = 1; break; }
+            rtti = rd64(rtti);
+        }
+        if (!is_em) continue;
+        int32_t hp = (int32_t)rd32(obj + WT_EM_HP_OFF);
+        int32_t max_hp = (int32_t)rd32(obj + WT_EM_MAX_HP_OFF);
+        int32_t min_hp = (int32_t)rd32(obj + WT_EM_MIN_HP_OFF);
+        int32_t orig_hp = hp, orig_min = min_hp;
+        wt_training_enemy_step(&hp, max_hp, &min_hp,
+                               rd32(obj + WT_EM_DESPAWN_REQ1_OFF),
+                               rd32(obj + WT_EM_DESPAWN_REQ2_OFF),
+                               rd32(obj + WT_EM_DESPAWN_FLAGS_OFF),
+                               ent_flags);
+        if (min_hp != orig_min) wr32(obj + WT_EM_MIN_HP_OFF, (uint32_t)min_hp);
+        if (hp != orig_hp) wr32(obj + WT_EM_HP_OFF, (uint32_t)hp);
+    }
+}
 /* 0x7100983610 is empty and called once, just after the frame's pads were copied (0x710095f40c). What gameplay reads is rewritten
  * here: every pad of the first copy, the gameplay copy, the one record. The menus' copy comes from the raw pads later (0x710095f464). */
 void h_rebind_pads(Ctx *c) {
     static const struct { uint64_t at; int n; } copies[] = {{0x7104d8f338ull, 4}, {0x7104d8f418ull, 4}, {0x7104d8f5d8ull, 1}};
     presence_tick(c);
+    debug_tick(c);
+    achieve_tick(c);
+    training_inf_hp_tick(c);
     if (!game_rebind_live || !(game_rebind_on[0] | game_rebind_on[1])) return;
     const uint8_t *r = rebind_cur(c);
     if (!r) return;
@@ -80,6 +364,7 @@ void h_rebind_pads(Ctx *c) {
 B3_FN void f_710095f464(Ctx *c);
 void h_rebind_menu_pads(Ctx *c) {
     f_710095f464(c);
+    if (g_debug_pad) { debug_pad(0x7104d8f4f8ull, 1); g_debug_pad_edge[1] = 0; }
     if (!game_rebind_live || !(game_rebind_on[0] | game_rebind_on[1])) return;
     uint64_t fp; uint8_t b; uint16_t h;
     memcpy(&fp, (void *)(uintptr_t)0x710249c388ull, 8); memcpy(&b, (void *)(uintptr_t)(fp + 0x12), 1); memcpy(&h, (void *)(uintptr_t)(fp + 0x16), 2);
@@ -206,32 +491,39 @@ void h_quad_walk(Ctx *c) {
 
 /* f_7100d02de0(mode w0): the game's main loop (0x7100670b80) asks for its frame-rate mode each frame from its own state
  * flags (1 = 30 fps on the title, in menus and cutscenes; 0 = 60; 2 = 15); the mode is applied at 0x7100cfd9b8 (present
- * interval 1 / 2 / 4) and read back by 0x7100670c08 and 0x7100cb4f54 (frames -> seconds at 60 / 30 / 15). With
- * cutscene_fps = 60 (graphics.ini, WT_CUTSCENE_FPS) a 1 is made 0: those scenes run as gameplay does. Each change of
- * the mode asked for is logged with the wall-clock time (the start and end of a cutscene). */
+ * interval 1 / 2 / 4) and read back by 0x7100670c08 and 0x7100cb4f54 (frames -> seconds at 60 / 30 / 15). By default a 1
+ * is made 0 so the title, menus and cutscenes run at 60 fps (or frame_rate above 60; WT_CUTSCENE_FPS=30 keeps the console's
+ * 30 fps mode for testing). Each change of the mode asked for is logged with the wall-clock time (the start and end of a
+ * cutscene). */
 B3_FN void f_7100d02de0(Ctx *c);
-/* frame_rate above 60 (graphics.ini; gfx_options.c sets RECOMPS_UNCAP=1): the clock below measures real time below 1.0 */
+/* frame_rate above 60 (graphics.ini; gfx_options.c sets RECOMPS_UNCAP=1 and WT_PACE_RATE=<fps>): the clock below measures real time below 1.0 */
 static int uncap_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMPS_UNCAP"); v = e && atoi(e); } return v; }
-static int g_fps_forced;                           /* the game asked for 30 fps and runs at 60 (cutscene_fps = 60) */
+static int pace_rate(void) { static int v = -1; if (v < 0) { const char *e = getenv("WT_PACE_RATE"); v = e ? atoi(e) : 0; } return v; }
+static int cutscene_30(void) { static int v = -1; if (v < 0) { const char *e = getenv("WT_CUTSCENE_FPS"); v = e && atoi(e) == 30; } return v; }
+static int g_fps_forced;                           /* the game asked for 30 fps and runs at 60 / frame_rate */
 static int g_one_pass;                             /* h_frame_clock: this fixed-step frame runs one logic step (h_main_pass) */
 static int g_half;                                 /* the last frame ran the first kind of logic step alone, so this one is the second (h_step_kind) */
+static int g_exact;                                /* h_frame_clock: this frame is a fixed-step one of the spider ride's scene, whose steps must be 1.0 (scene_even) */
 static uint32_t state_flags(void) { uint64_t fp; uint32_t f; memcpy(&fp, (void *)(uintptr_t)0x710249c388ull, 8); memcpy(&f, (void *)(uintptr_t)fp, 4); return f; }
-__declspec(dllexport) volatile int game_cutscene_fps;      /* 0 = not read yet, 30 / 60; the PC menu (pcmenu.c) changes it while the game runs */
 void h_fps_mode_set(Ctx *c) {
     static int last = -1;
-    if (!game_cutscene_fps) { const char *e = getenv("WT_CUTSCENE_FPS"); game_cutscene_fps = e && atoi(e) == 60 ? 60 : 30; }
-    int sixty = game_cutscene_fps == 60;
+    int sixty = !cutscene_30();
+    int rate = pace_rate(), below = rate > 0 && rate < 60;
     int want = (int)(uint32_t)c->x[0];
+    /* title, menus, cutscenes and rides (flag 16) run at 60 fps or frame_rate (real time). At frame_rate <= 30 they keep
+     * the console's native 30 fps 2-pass mode. The chapter 3 spider ride's prompt scene (g_exact = eva142) keeps exact 1.0
+     * steps: 60 single steps/s at >= 60 (display.c paces interval 2 at 60 Hz above 60), or 30 two-step frames/s below 60. */
+    g_fps_forced = want == 1 && (rate > 0 && rate <= 30 ? 0 : g_exact ? (!uncap_on() && !below) : (uncap_on() || below || sixty || (state_flags() & 0x10000)));
     if (want != last) {
         struct timespec ts; timespec_get(&ts, TIME_UTC);
         printf("fps mode: the game asks for mode %d (%s) at %.3f s (wall clock; WT_FRAMETIMES has it per frame)%s\n", want, want == 0 ? "60 fps" : want == 1 ? "30 fps" : want == 2 ? "15 fps" : "?",
-               (double)ts.tv_sec + ts.tv_nsec / 1e9, sixty && want == 1 ? ": runs at 60 (cutscene_fps = 60)" : "");
+               (double)ts.tv_sec + ts.tv_nsec / 1e9,
+               g_fps_forced ? (uncap_on() || below ? ": runs at frame_rate" : ": runs at 60")
+                            : (want == 1 && g_exact && uncap_on() ? ": runs at 60 (exact step)"
+                             : want == 1 && g_exact && below ? ": runs at 30 (exact step)" : ""));
         fflush(stdout);
         last = want;
     }
-    /* above 60 fps the 30 fps scenes run at frame_rate too (real time), but not the ride set pieces (#45: flag 16, the game's
-     * mode 1 is 2 ticks of frame_rate there): the chapter 3 spider ride's prompts need logic steps of exactly 1.0, 60 a second (scene_even) */
-    g_fps_forced = want == 1 && (uncap_on() ? !(state_flags() & 0x10000) : sixty);
     if (g_fps_forced) c->x[0] = 0;
     f_7100d02de0(c);
 }
@@ -242,6 +534,21 @@ void h_fps_mode_set(Ctx *c) {
  * the step stays even, 0.5 at 60, 1.0 at 30, and what late frames owe is paid off gently (scene_step.h), on the spider ride in whole frames (scene_even). (A fixed 0.5: 92.3 s for the 92.1 s cutscene at 60 fps, but 97.9 s at 56 fps in 4K.) A measured step (w1 = 1)
  * follows the real frame time already. */
 B3_FN void f_7100c1f600(Ctx *c);
+/* Is scene ev%04x playing? The scene slots: *0x71024aae68, 8 of 112 bytes, +0 bit 0 on, +56 the scene, its header at +8, the number at +4. */
+static int scene_playing(uint32_t ev) {
+    uint64_t slots;
+    memcpy(&slots, (void *)(uintptr_t)0x71024aae68ull, 8);
+    for (int i = 0; slots && i < 8; i++) {
+        uint64_t q = slots + 112 * (uint64_t)i, sc, hdr; uint32_t on, n;
+        memcpy(&on, (void *)(uintptr_t)q, 4); memcpy(&sc, (void *)(uintptr_t)(q + 56), 8);
+        if (!(on & 1) || !sc) continue;
+        memcpy(&hdr, (void *)(uintptr_t)(sc + 8), 8);
+        if (!hdr) continue;
+        memcpy(&n, (void *)(uintptr_t)(hdr + 4), 4);
+        if (n == ev) return 1;
+    }
+    return 0;
+}
 /* The main loop runs two logic steps in a frame of a fixed-step scene, when flags 28 and 30 were set before the frame's first:
  * 2 steps of 1.0 a 30 Hz frame, 60 a second, each 1/60 s. They are of two kinds. In the first, flag 27 set (0x7100670d0c to
  * 0x7100670d90), the timeline update 0x7100bbcb94 recomputes its pause bits. In the second (0x7100670da4: pads, 0x7100671600) it
@@ -338,14 +645,14 @@ void fps_census(Ctx *c, uint64_t site, uint64_t field, uint64_t v, int code) {
  * fps_ci / fps_cf). The game's counters move 1 a frame, made for 60 Hz frames (30 Hz in the 30 fps scenes). Each clock
  * update adds its step (frames of the game's own cadence) to an accumulator; G = the whole frames due so far (at most 4
  * an update). A counter visit moves by the frames due since that field's last visit when it also ran in the previous
- * update, so it keeps the game's time at 90, 120, 144 fps or a rate that changes from frame to frame; a second visit in
- * the same update moves as the first did (a counter the game steps twice a frame); any other visit (the first, a one-off
- * event) moves 1 as made. A countdown never passes 0 in one visit and takes the stock step at 0 (a test of the result
- * for 0 fires as made; at 0 nothing is owed); an up-counter moves at most 1 a visit (a test for an exact value is not
- * passed over); what a limit holds back is owed to the next visits (at most 8). Off (the stock 1) unless frame_rate is
- * above 60; WT_FPS_COUNTERS=0 keeps the stock one above 60 too (tests: is a fault the sites'). The rules of B2recomp's
- * fps_patch.py (finding 134), written again for B3. */
-static int fc_sites_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("WT_FPS_COUNTERS"); v = uncap_on() && !(e && !atoi(e)); } return v; }
+ * update, so it keeps the game's time at 30, 60, 90, 120, 144 fps or a rate that changes from frame to frame (at a steady
+ * 60 fps, step == 1.0 gives the stock 1); a second visit in the same update moves as the first did (a counter the game
+ * steps twice a frame); any other visit (the first, a one-off event) moves 1 as made. A countdown never passes 0 in one
+ * visit and takes the stock step at 0 (a test of the result for 0 fires as made; hitting 0 owes nothing); an up-counter
+ * moves at most 1 a visit (a test for an exact value is not passed over); what a limit holds back is owed to the next
+ * visits (at most 8). WT_FPS_COUNTERS=0 keeps the stock 1 at any rate (tests: is a fault the sites'). The rules of
+ * B2recomp's fps_patch.py (finding 134), written again for B3. */
+static int fc_sites_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("WT_FPS_COUNTERS"); v = !(e && !atoi(e)); } return v; }
 static float fc_stab[256];                  /* the step of update n at [n & 255] (fps_fs) */
 static uint64_t fc_gtab[256];               /* G of update n at [n & 255], stored before n is published: other threads read n, then its G */
 typedef struct { uint64_t key, field, S, U; int64_t now, carry; float f; } FcCnt;
@@ -393,11 +700,13 @@ uint32_t fps_ci(Ctx *c, uint64_t key, uint64_t field, uint32_t wb, int k, int si
     if (!fc_sites_on() || !g_upd) return (uint32_t)k;
     FcCnt *r;
     int64_t de = fc_visit(key, field, &r), w = (int32_t)wb;
-    /* at 0 a countdown takes the stock step and owes nothing: frames of 2 below 60 fps would pile up there and cut the next
-     * window short (issue 134) */
+    /* at 0 a countdown takes the stock step and owes nothing: frames of 2+ below 60 fps would pile up there and cut the next
+     * window short (issue 134); hitting 0 on this visit clears carry for the same reason */
     if (sign < 0 && w == 0) { r->carry = 0; return (uint32_t)k; }
-    if (sign < 0) fc_limit(r, &de, w > k ? 1 + (w - k) / k : 1);
-    else fc_limit(r, &de, 1);
+    if (sign < 0) {
+        int64_t keep = w > k ? 1 + (w - k) / k : 1;
+        if (de >= keep) { de = keep; r->carry = 0; }
+    } else fc_limit(r, &de, 1);
     return (uint32_t)(k * de);
 }
 /* a float counter's add of +/-1.0 (w: its value before): the frames that multiply the 1.0 */
@@ -406,6 +715,7 @@ int fps_cf(Ctx *c, uint64_t key, uint64_t field, float w, int sign) {
     if (!fc_sites_on() || !g_upd) return 1;
     FcCnt *r;
     int64_t de = fc_visit(key, field, &r);
+    if (sign < 0 && w <= 0.0f) { r->carry = 0; return 1; }
     fc_limit(r, &de, sign < 0 ? (w >= 2.0f ? 1 + (int64_t)(w - 1.0f) : 1) : 1);
     return (int)de;
 }
@@ -420,6 +730,19 @@ float fps_fs(Ctx *c, uint64_t key, uint64_t field) {
     float f = r->U == n ? r->f : r->U == n - 1 ? fc_stab[n & 255] : 1.0f;
     r->f = f; r->U = n; r->S = fc_gtab[n & 255];
     return f;
+}
+/* a smoothing x += k (T - x) a frame (lifter/eh.rs FPS_EASE_SITES; k in s<r>): k becomes 1 - (1 - k)^step, what frames of
+ * this update's length add up to in the same time; unchanged at a step of 1.0. Off: stock. */
+void fps_ease(Ctx *c, int r) {
+    float k = c->v[r].f[0], st = fc_stab[__atomic_load_n(&g_upd, __ATOMIC_ACQUIRE) & 255];
+    if (fc_sites_on() && st != 1.0f && k > 0.0f && k < 1.0f) c->v[r].f[0] = 1.0f - powf(1.0f - k, st);
+}
+/* the same for a site of shared code, only while the chapter select runs: r < 0 is its update (once an update), else the
+ * k is eased when that ran in this update or the one before (the two are not ordered here). */
+void fps_ease_map(Ctx *c, int r) {
+    static uint64_t map_upd = ~(uint64_t)0 - 1;
+    uint64_t n = __atomic_load_n(&g_upd, __ATOMIC_ACQUIRE);
+    if (r < 0) map_upd = n; else if (n - map_upd <= 1) fps_ease(c, r);
 }
 /* f_71007077d0(w0): the game's set / clear of flag 28, called by a scene's start (0x7100bb1bf4) and end (0x7100bb2a6c, after it
  * zeroes the movie handle at +168). A movie scene left without it plays on with the subtitles of a 30 fps scene (#72), so it is
@@ -447,13 +770,41 @@ static void keep_movie_flag(Ctx *c) {
  * distance cut, as with the Switch "Increased LOD" mod (mov w8, #0 at 7100bd5b2c), which runs after that cut. */
 __declspec(dllexport) volatile int game_model_lod;         /* 0 = not read yet, 1 the game's, 2 highest; the PC menu (pcmenu.c) changes it */
 B3_FN void f_7100bd563c(Ctx *c);
+static int model_lod_highest(void) {
+    if (!game_model_lod) { const char *e = getenv("WT_MODEL_LOD"); game_model_lod = e && !strcmp(e, "highest") ? 2 : 1; }
+    return game_model_lod == 2;
+}
 void h_model_lod(Ctx *c) {
     int32_t last, *out = (int32_t *)(uintptr_t)c->x[1];
     memcpy(&last, (void *)(uintptr_t)(c->x[0] + 0x14), 4);
     int levels = (int32_t)c->x[2] < last ? (int32_t)c->x[2] : last;      /* the last level this call may pick */
     f_7100bd563c(c);
-    if (!game_model_lod) { const char *e = getenv("WT_MODEL_LOD"); game_model_lod = e && !strcmp(e, "highest") ? 2 : 1; }
-    if (game_model_lod == 2 && (*out > 0 || (*out == -1 && levels > 0))) *out = 0;
+    if (model_lod_highest() && (*out > 0 || (*out == -1 && levels > 0))) *out = 0;
+}
+/* [witchtime] issue 223: the white puff under the flower groups is its own model (It0003_ground, object 0xeef00 at x19 + 0x12d0),
+ * hidden below 0.05 of the screen, the default 710082064c stores from w[r] when the object is set up. With model_lod =
+ * highest it gets a cutoff next to none (not 0: the function reads a level's 0 as not set). Found by ekius42. */
+void lod_cut(Ctx *c, int r) {
+    uint32_t id; memcpy(&id, (void *)(uintptr_t)(c->x[19] + 0x12d0), 4);
+    if (id == 0xeef00 && (uint32_t)c->x[r] == 0x3d4ccccd && model_lod_highest()) c->x[r] = 0x358637bd;      /* 1e-6f */
+}
+/* [witchtime] issue 245: DLAA takes no scene smaller than its output, so the game's resolution levels are held at the top,
+ * for every player. 71006d3bb4, once a frame, picks the scene's target set (8 sets, 1600x896 .. 640x360; 0 and 1 are both 1600x896).
+ * In play (no flag at G + 0x4a44 / 0x4a38, G = *0x710249c4a8) the set is table[min(n, cap) + 3] of {1, 1, 2, 3, 4, 5, 6}
+ * (0x710183beb4), n = the int at G + 0x4a34 plus a global's and a flag's part: 0 gives set 3, 1440x816, and -3 or less the
+ * first entry, 1600x896. The int at G + 0xd610 (-1 as a rule) only moves the second index the function makes. Held: the
+ * selector runs with -8 there and the game's own number is put back.
+ * Not covered: set 7 (640x360), picked without n when *(*0x710249d0d8 + 816) is 1; never seen in a run. */
+B3_FN void f_71006d3bb4(Ctx *c);
+void h_res_select(Ctx *c) {
+    static int hold = -1;      /* WT_RES_HOLD=0: the game's own levels (TEST) */
+    if (hold < 0) { const char *e = getenv("WT_RES_HOLD"); hold = !e || atoi(e); }
+    uint64_t g; memcpy(&g, (void *)(uintptr_t)0x710249c4a8ull, 8);
+    if (!hold || !g) { f_71006d3bb4(c); return; }
+    int32_t *n = (int32_t *)(uintptr_t)(g + 0x4a34), was = *n;
+    *n = -8;
+    f_71006d3bb4(c);
+    *n = was;
 }
 /* TEST ONLY: RECOMPS_TEST_WITCHTIME=<s>[,<s>...]: Witch Time starts at those seconds after the first frame, as a dodge at the
  * last moment starts it: 0x71007a2894(manager *0x710249c470, w1..w5 0, speed s0 0.02, length s1 180 frames, s2 0; the
@@ -484,9 +835,13 @@ void h_frame_clock(Ctx *c) {
     g_clock_ctx = c;
     keep_movie_flag(c);
     test_witch_time(c);
-    int fixed = (uint32_t)c->x[1] == 0;
-    /* s0 is 4.0 in the game's mode 2 */
-    g_one_pass = fixed && c->v[0].f[0] == 1.0f && (game_cutscene_fps == 60 || uncap_on());
+    int fixed = (uint32_t)c->x[1] == 0, ride = state_flags() & 0x10000;
+    int rate = pace_rate(), below = rate > 0 && rate < 60;
+    g_exact = fixed && ride && scene_playing(0xa142);
+    /* s0 is 4.0 in the game's mode 2; at frame_rate <= 30 (or eva142 below 60) keep the console's 2-pass 30 Hz mode */
+    g_one_pass = fixed && c->v[0].f[0] == 1.0f && (rate > 0 && rate <= 30 ? 0 : g_exact ? !below : (!cutscene_30() || uncap_on() || below || ride));
+    float old_carry = 0.0f;
+    if (!fixed) memcpy(&old_carry, (void *)(uintptr_t)(obj + 0xe4), 4);
     f_7100c1f600(c);
     {
         static float owed;                         /* 30 Hz frames of real time the scene is behind (scene_step.h) */
@@ -494,30 +849,39 @@ void h_frame_clock(Ctx *c) {
         if (fixed) {
             float v, ms;
             uint32_t flags = state_flags();
-            int ride = flags & 0x10000;
             memcpy(&v, (void *)(uintptr_t)(obj + 0xe0), 4); memcpy(&ms, (void *)(uintptr_t)(obj + 0xf0), 4);
-            float even = g_one_pass ? 0.5f : 1.0f;     /* the step of a frame on time; above 60 fps a frame is shorter */
+            float even = g_one_pass ? 0.5f : 1.0f;     /* the step of a frame on time; at frame_rate != 60 a frame is shorter or longer */
+            if (g_one_pass && !g_exact && rate > 0 && rate != 60) even = 30.0f / (float)rate;
             float due = ms > 0.0f && ms == ms ? ms / (1000.0f / 30.0f) : even;
-            if (uncap_on() && due < even && !ride) even = due;
+            if (uncap_on() && !rate && due < even && !g_exact) even = due;
             /* the load before a scene is not the scene's time, nor is its pause menu (flags 14 and 0: its clock stands) */
             if (!was_fixed || flags & 0x4001) { owed = 0.0f; due = even; }
-            float k = ride ? scene_even(&owed, due, even, &g_one_pass, g_half) : scene_step(&owed, due, even);
+            float k = g_exact ? scene_even(&owed, due, even, &g_one_pass, g_half) : scene_step(&owed, due, even);
             v *= g_one_pass ? 2.0f * k : k;            /* one logic step: it is 2 of the 1/60 s ones of a 30 Hz frame */
             memcpy((void *)(uintptr_t)(obj + 0xe0), &v, 4);
         }
         was_fixed = fixed;
     }
-    /* frame_rate above 60: a measured step (w1 = 1) is this frame's ms / the ms of a 60 Hz frame (+0xec) with the floor 1.0
-     * lowered to 1/16 (960 fps) and no carry; the 2.0 ceiling (slow below 30 fps) and the global override (7100ba3300's float,
-     * when above 0) stay the game's. The game's frame counters of tools/wtbuild/fps_counters.txt follow (fps_ci below). */
-    if (!fixed && uncap_on()) {
+    /* Gameplay (w1 = 1): keep real time down to 15 fps (4.0 ceiling, matching the game's 15 fps mode and scene_step.h;
+     * stock f_7100c1f600 clamps at 2.0, slowing down below 30 fps — issue 210). Above 60 fps (uncap_on), also lower the
+     * 1.0 floor to 1/16 (960 fps) with no carry. The global override (7100ba3300's float, when above 0) always wins. */
+    if (!fixed) {
         uint64_t p; float ov, ms, per;
         memcpy(&p, (void *)(uintptr_t)0x71024aaea0ull, 8); memcpy(&ov, (void *)(uintptr_t)p, 4);
         memcpy(&ms, (void *)(uintptr_t)(obj + 0xf0), 4); memcpy(&per, (void *)(uintptr_t)(obj + 0xec), 4);
         if (!(ov > 0.0f) && per > 0.0f && ms == ms) {
-            float s = ms / per, z = 0.0f;
-            s = s < 0.0625f ? 0.0625f : s > 2.0f ? 2.0f : s;
-            memcpy((void *)(uintptr_t)(obj + 0xe0), &s, 4); memcpy((void *)(uintptr_t)(obj + 0xe4), &z, 4);
+            if (uncap_on()) {
+                float s = ms / per, z = 0.0f;
+                s = s < 0.0625f ? 0.0625f : s > 4.0f ? 4.0f : s;
+                memcpy((void *)(uintptr_t)(obj + 0xe0), &s, 4); memcpy((void *)(uintptr_t)(obj + 0xe4), &z, 4);
+            } else {
+                float s = ms / per - (old_carry == old_carry ? old_carry : 0.0f);
+                if (s > 2.0f) {
+                    float z = 0.0f;
+                    if (s > 4.0f) s = 4.0f;
+                    memcpy((void *)(uintptr_t)(obj + 0xe0), &s, 4); memcpy((void *)(uintptr_t)(obj + 0xe4), &z, 4);
+                }
+            }
         }
     }
     {   /* this update's step into the frames due (fps_ci), then the update is published */
@@ -530,6 +894,12 @@ void h_frame_clock(Ctx *c) {
         g += (uint64_t)t;
         fc_gtab[(g_upd + 1) & 255] = g;
         fc_stab[(g_upd + 1) & 255] = st > 0.0f && st == st ? st : 1.0f;
+        static int log = -1;                       /* [witchtime] TEST ONLY: WT_STEPLOG=1: the game's step every 300 updates */
+        if (log < 0) log = getenv("WT_STEPLOG") != NULL;
+        if (log && g_upd % 300 == 0) {
+            float ms, per; memcpy(&ms, (void *)(uintptr_t)(obj + 0xf0), 4); memcpy(&per, (void *)(uintptr_t)(obj + 0xec), 4);
+            printf("steplog: update %llu fixed %d step %g ms %g per %g frames due %llu\n", (unsigned long long)g_upd, fixed, st, ms, per, (unsigned long long)g);
+        }
     }
     if (fc_on > 0) { while (__atomic_exchange_n(&fc_lock, 1, __ATOMIC_ACQUIRE)) {} g_upd++; if (g_upd % 1200 == 0) fc_dump(); __atomic_store_n(&fc_lock, 0, __ATOMIC_RELEASE); }
     else __atomic_store_n(&g_upd, g_upd + 1, __ATOMIC_RELEASE);
@@ -777,6 +1147,40 @@ void h_cam_upload(Ctx *c) {
     memcpy((void *)(uintptr_t)(rec + 0x40), m, sizeof m);
     if (ext) memcpy((void *)(uintptr_t)(rec + 0x1b0), m, sizeof m);
 }
+/* [witchtime] motion vectors: which slot held an object's bone palette last frame. f_7100d17d44(object x0, buffer table x1,
+ * mesh part x2 = {u16 *bones, int count}) writes the part's palette (3 x 4 floats a bone, x [object + 0x40] instances) into
+ * constant buffer 14's slot: buffer = *(x1 + [object + 0x88] * 0x18), slot = buffer[+0x30] + buffer[+0x38] * index, the index
+ * at +0x68 (+0x6c when [+0x18] is not 0) going 0, 1, 2 with each write; returns 1 when it wrote. The table's entry is one of
+ * two buffers in turn, each with its own index, so a part's palette goes through six slots and nothing in the buffers says
+ * which one was last frame's. While FSR runs (game_fsr_w) each write is noted here by object and part, and the pair (this
+ * slot, the slot of the write before) goes to the runtime (nvn_vk_fsr.c fsr_mv_last). An older write needs no check here: the
+ * runtime has only the bytes of the slots drawn in the last frame, and a part's slots are its own. Three job threads call it
+ * at once: one lock.
+ * shortcut: both tables are direct mapped, so two parts of one hash lose a pair (the camera's motion is used); 65,536
+ * entries for the few hundred parts of a frame. */
+typedef struct { volatile uint64_t dst, prev; } GameMvPair;
+__declspec(dllexport) GameMvPair game_mv_pairs[1 << 16];      /* by the slot's address (mv_hash) */
+B3_FN void f_7100d17d44(Ctx *c);
+static uint32_t mv_hash(uint64_t a, uint64_t b) { uint64_t h = (a ^ (b << 1) ^ (b >> 7)) * 0x9e3779b97f4a7c15ull; return (uint32_t)(h >> 48); }
+void h_palette_upload(Ctx *c) {
+    uint64_t obj = c->x[0], tab = c->x[1], part = c->x[2], buf = 0, base = 0, stride = 0;
+    int32_t ent = 0; uint32_t alt = 0, idx = 0;
+    if (game_fsr_w > 0) { memcpy(&ent, (void *)(uintptr_t)(obj + 0x88), 4); memcpy(&buf, (void *)(uintptr_t)(tab + (uint64_t)((int64_t)ent * 0x18)), 8); }
+    if (buf) { memcpy(&alt, (void *)(uintptr_t)(buf + 0x18), 4); memcpy(&idx, (void *)(uintptr_t)(buf + (alt ? 0x6c : 0x68)), 4); memcpy(&base, (void *)(uintptr_t)(buf + 0x30), 8); memcpy(&stride, (void *)(uintptr_t)(buf + 0x38), 8); }
+    f_7100d17d44(c);
+    if (!buf || (uint32_t)c->x[0] != 1 || !base) return;
+    static struct { uint64_t obj, part, dst; } last[1 << 16];
+    static char lock;
+    uint64_t dst = base + stride * (uint64_t)(int64_t)(int32_t)idx, prev = 0;
+    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {}
+    {   __typeof__(last[0]) *l = &last[mv_hash(obj, part)];
+        if (l->obj == obj && l->part == part) prev = l->dst;
+        l->obj = obj; l->part = part; l->dst = dst;
+        GameMvPair *p = &game_mv_pairs[mv_hash(dst, 0)];
+        p->dst = 0; p->prev = prev; p->dst = dst;      /* (the runtime reads dst, prev, dst) */
+    }
+    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+}
 /* f_7100c0ef04(layout x0, state out x1, element w2, time s0): one element of a UI layout (a .uid of ui/*.dat: elements of 0x1b4
  * bytes from layout + [layout + 0xc]) at this frame: its base position (+0, +4), turn, scale and colours into out + 0x10 ..,
  * then its animation tracks; one caller, 0x7100c12340, every frame. The layouts are in a 1280x720 space around the
@@ -899,6 +1303,36 @@ void h_ui_element(Ctx *c) {
             float k = a > 16.0f / 9.0f ? a * 9.0f / 16.0f : 16.0f / (a * 9.0f);
             v[0] *= k; v[1] *= k; memcpy((void *)(uintptr_t)(out + 0x50), v, 8);
         }
+    } else if (kind == 1 && ty == 2001 && sz[0] == 600.0f && sz[1] == 720.0f && !strncmp(ui_name(lay), "hud0200", 7)) {
+        /* Verse Results' white painted backdrop (el 26, 27; 27, 28 in en-GB): right-anchored at x = 640 with a diagonal left
+         * edge ~350 left of that anchor at y = 0. With hud_area = screen on ultrawide, el 0 moves the whole layout to the
+         * right edge below. Centered on ultrawide or on a taller screen, scale uniformly around that diagonal point so the
+         * slope stays and the right / top / bottom edges reach the screen's. */
+        float ex_w = game_hud_centre && a > 16.0f / 9.0f ? (720.0f * a - 1280.0f) * 0.5f : 0.0f;
+        float ex_h = a < 16.0f / 9.0f ? (1280.0f / a - 720.0f) * 0.5f : 0.0f;
+        float k = (350.0f + ex_w) / 350.0f, ky = (360.0f + ex_h) / 360.0f;
+        if (ky > k) k = ky;
+        if (k > 1.0f) {
+            float x;
+            v[0] *= k; v[1] *= k; memcpy((void *)(uintptr_t)(out + 0x50), v, 8);
+            memcpy(&x, (void *)(uintptr_t)(out + 0x10), 4); x += 350.0f * (k - 1.0f); memcpy((void *)(uintptr_t)(out + 0x10), &x, 4);
+        }
+    } else if ((el == 3 || el == 4 || el == 5 || el == 37) && (ex[0] == 640.0f || ex[0] == -640.0f) && !strncmp(ui_name(lay), "huda07a", 7)) {
+        /* Jeanne side-mission Verse Results: el 2 is a 1280x720 dim (widened above); el 3, 4 are its right-anchored 500x720
+         * backdrop at x = 640; el 5 (id 97) holds the rows at x = 640; el 37 (child of el 5, x = -640) sits centred at x = 0. */
+        float x; memcpy(&x, (void *)(uintptr_t)(out + 0x10), 4);
+        if (a > 16.0f / 9.0f) {
+            float extra = (720.0f * a - 1280.0f) * 0.5f;
+            if (!game_hud_centre) {
+                x += el == 37 ? -extra : extra;
+                memcpy((void *)(uintptr_t)(out + 0x10), &x, 4);
+            } else if (el == 3 || el == 4) {
+                x += extra; v[0] *= (500.0f + extra) / 500.0f;
+                memcpy((void *)(uintptr_t)(out + 0x10), &x, 4); memcpy((void *)(uintptr_t)(out + 0x50), v, 8);
+            }
+        } else if (a < 16.0f / 9.0f && (el == 3 || el == 4)) {
+            v[1] *= 16.0f / (a * 9.0f); memcpy((void *)(uintptr_t)(out + 0x50), v, 8);
+        }
     }
     if (!(a > 16.0f / 9.0f)) return;
     float rule = kind == 2 ? ui_rule(lay, el) : kind == 6 ? ui_rule(lay, el + 1) : 0.0f;
@@ -910,9 +1344,138 @@ void h_ui_element(Ctx *c) {
     }
     if (el != 0 || game_hud_centre) return;
     float x0 = ex[0], x;
-    if (!(x0 >= 200.0f || x0 <= -200.0f) || strncmp(ui_name(lay), "hud", 3)) return;
+    if (!(x0 >= 200.0f || x0 <= -200.0f) && x0 != 0.0f) return;
+    const char *nm = ui_name(lay);
+    int vr = x0 == 0.0f && !strncmp(nm, "hud0200", 7);      /* Verse Results: el 0 is at (0, 0), all children sit on the right edge (640) */
+    if (!vr && (!(x0 >= 200.0f || x0 <= -200.0f) || strncmp(nm, "hud", 3))) return;
     memcpy(&x, (void *)(uintptr_t)(out + 0x10), 4);
     float extra = (720.0f * a - 1280.0f) * 0.5f;
-    x += x0 > 0.0f ? extra : -extra;
+    x += (vr || x0 > 0.0f) ? extra : -extra;
     memcpy((void *)(uintptr_t)(out + 0x10), &x, 4);
+}
+
+/* [witchtime] The Options screen's fifth tab, "PC Settings" (docs/RE_NOTES.md section 8, "The fifth tab"). The game has four
+ * categories in about 30 places, so it keeps four: the fifth tab is category 3 (Screen Display) with another row list.
+ * - the strip's layout (option0011.uid) gets an eighth element, a fifth anchor like the other four, and the five 160 apart
+ * - each strip gets a fifth tab object in the page of runtime/options_row.c, which also has the strip's methods call it
+ * - the tab select, which every change of category calls just after storing it, counts five positions and stores 3 for 3 and 4
+ * - the list build takes the row list of the position */
+#define OPTX        0x7105a00000ull                       /* runtime/options_row.c OPTX_BASE */
+#define OPT_SLOT(i) (OPTX + 0x900 + 0xc0ull * (i))        /* four of them: +0 the strip, +0x10 its fifth tab (0xb0 bytes) */
+#define OPT_LIST(k) (OPTX + 0xc00 + 0x80ull * (k))        /* u32 count and row numbers: 0 Screen Display with the PC rows (four tabs), 1 the game's Screen Display, 2 PC Settings */
+#define OPT_PC_LABEL 0x1a9a646fu                          /* crc32("menu_option_list_pc_settings") & 0x7fffffff */
+__declspec(dllexport) volatile int game_opt_five;         /* 0 four tabs; 1 five wanted (options_row.c: its rows have their text); 2 and the layout has the fifth anchor */
+static struct { int at; uint32_t cursor[2]; } opt_state[4];      /* by slot: the position 0 .. 4, and the cursors of Screen Display and PC Settings */
+B3_FN void f_7100c0f6d0(Ctx *c);      /* (w0 a layout group, w1 a number) -> the .uid file; one caller, the layout's set-up 0x7100c10c14 */
+B3_FN void f_7100aa4c64(Ctx *c);      /* the tab strip's constructor */
+B3_FN void f_7100aa4de4(Ctx *c);      /* and destructor */
+B3_FN void f_7100aa5718(Ctx *c);      /* (x0 strip, w1 tab, w2 at once) select */
+B3_FN void f_7100aa6148(Ctx *c);      /* (x0 tab, w1 message) the tab's label */
+B3_FN void f_7100a32390(Ctx *c);      /* (x0 screen) the list build */
+B3_FN void f_7100b27ea4(Ctx *c);      /* a widget's constructor */
+B3_FN void f_7100b2866c(Ctx *c);      /* and destructor */
+B3_FN void f_7100c1525c(Ctx *c);      /* (x0 a widget's layout, w1 animation, w2 6 = at its end, s0 -1.0) play */
+static int opt_slot(uint64_t strip) {
+    for (int i = 0; game_opt_five && i < 4; i++) if (rd64(OPT_SLOT(i)) == strip) return i;
+    return -1;
+}
+/* The file read is not changed: the copy has the elements (0x1b4 bytes each, x at +0, the number at +0x48) and the table of
+ * numbers again at its end, where the header now points. Only the known file is taken. */
+void h_ui_file(Ctx *c) {
+    static _Alignas(16) uint8_t five[0x121c + 8 * 0x1b4 + 8 * 8];
+    static const uint32_t head[6] = {7, 7, 5, 0x30, 0x10a4, 0x10dc};
+    static const float x[8] = {0, -415, 455, -300, -140, 20, 180, 340};      /* the L and R pictures, the five tabs (the game: -380, 380, -250, -80, 80, 250) */
+    uint32_t number = (uint32_t)c->x[1];
+    f_7100c0f6d0(c);
+    const uint8_t *file = (const uint8_t *)(uintptr_t)c->x[0];
+    if (!game_opt_five || number != 0x11 || !file || memcmp(file, head, sizeof head)) return;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < 0x121c; i++) h = (h ^ file[i]) * 0x100000001b3ull;
+    if (h != 0x4d453533ae09e664ull) {
+        static int told;
+        if (!told++) printf("options tabs: option0011.uid is not the file known: four tabs, the PC rows stay on Screen Display\n");
+        return;
+    }
+    if (game_opt_five == 1) {
+        uint8_t *el = five + 0x121c;
+        uint32_t *map = (uint32_t *)(el + 8 * 0x1b4);
+        memcpy(five, file, 0x121c);
+        memcpy(el, file + 0x30, 7 * 0x1b4);
+        memcpy(el + 7 * 0x1b4, file + 0x30 + 6 * 0x1b4, 0x1b4);
+        *(uint32_t *)(el + 7 * 0x1b4 + 0x48) = 7;
+        for (int i = 1; i < 8; i++) memcpy(el + i * 0x1b4, &x[i], 4);
+        for (uint32_t i = 0; i < 7; i++) { map[2 * i] = i + 1; map[2 * i + 1] = i + 1; }      /* {number, element}, by number */
+        map[14] = 0x63; map[15] = 0;
+        ((uint32_t *)five)[0] = ((uint32_t *)five)[1] = 8;
+        ((uint32_t *)five)[3] = 0x121c;
+        ((uint32_t *)five)[4] = 0x121c + 8 * 0x1b4;
+        game_opt_five = 2;
+    }
+    c->x[0] = (uint64_t)(uintptr_t)five;
+}
+void h_tabs_ctor(Ctx *c) {
+    uint64_t strip = c->x[0];
+    f_7100aa4c64(c);
+    for (int i = 0; game_opt_five && i < 4; i++) if (!rd64(OPT_SLOT(i))) {
+        uint64_t tab = OPT_SLOT(i) + 0x10;
+        c->x[0] = tab; f_7100b27ea4(c);
+        memcpy((void *)(uintptr_t)(tab + 0x38), (void *)(uintptr_t)(strip + 0xa0 + 0x38), 0xb0 - 0x38);      /* as the constructor leaves the four: method tables and constants */
+        wr64(tab, rd64(strip + 0xa0));
+        wr64(OPT_SLOT(i), strip);
+        memset(&opt_state[i], 0, sizeof opt_state[i]);
+        break;
+    }
+    c->x[0] = strip;
+}
+static void opt_unlink(uint64_t node) {      /* {next, previous, list}, as the destructor does for each tab */
+    uint64_t list = rd64(node + 0x10);
+    if (!list) return;
+    wr64(rd64(node) + 0x10, rd64(node + 8));
+    wr64(rd64(node + 8) + 8, rd64(node));
+    wr64(node, 0); wr64(node + 8, 0); wr64(node + 0x10, 0);
+    wr32(list + 0x18, rd32(list + 0x18) - 1);
+}
+void h_tabs_dtor(Ctx *c) {
+    uint64_t strip = c->x[0];
+    int s = opt_slot(strip);
+    if (s >= 0) {
+        uint64_t tab = OPT_SLOT(s) + 0x10;
+        wr64(tab + 0x70, rd64(0x71024aa2d0ull) + 0x10); opt_unlink(tab + 0x80);
+        wr64(tab + 0x48, rd64(0x71024aa2d8ull) + 0x10); opt_unlink(tab + 0x58);
+        c->x[0] = tab; f_7100b2866c(c);
+        wr64(OPT_SLOT(s), 0);
+        c->x[0] = strip;
+    }
+    f_7100aa4de4(c);
+}
+void h_tabs_select(Ctx *c) {
+    uint64_t strip = c->x[0], screen = strip - 0x1d0, cursor = screen + 0x40e0 + 4 * 3;
+    int to = (int)(uint32_t)c->x[1], at_once = (uint32_t)c->x[2] != 0, s = game_opt_five == 2 ? opt_slot(strip) : -1;
+    if (s < 0 || to < 0 || to > 3) { f_7100aa5718(c); return; }
+    int was = opt_state[s].at, step = (to - (was == 4 ? 3 : was)) & 3;
+    int at = at_once ? to : step == 1 ? (was + 1) % 5 : step == 3 ? (was + 4) % 5 : to;      /* the screen's entry, R, L */
+    if (at_once) opt_state[s].cursor[0] = opt_state[s].cursor[1] = 0;      /* the screen opens at Controller with its cursors at the top (0x7100a2f938) */
+    else if (was >= 3 && at != was) opt_state[s].cursor[was - 3] = rd32(cursor);
+    if (!at_once && at >= 3 && at != was) wr32(cursor, opt_state[s].cursor[at - 3]);
+    opt_state[s].at = at;
+    wr32(screen + 0x40c8, at == 4 ? 3 : (uint32_t)at);
+    c->x[1] = (uint32_t)at;                  /* 4: none of the four */
+    f_7100aa5718(c);
+    uint64_t tab = OPT_SLOT(s) + 0x10;
+    c->x[0] = tab; c->x[1] = OPT_PC_LABEL; c->x[2] = 1; f_7100aa6148(c);
+    if ((rd32(tab + 0xa0) & 1) != (uint32_t)(at == 4)) {      /* as the select does for each of the four */
+        c->x[0] = tab + 8; c->x[1] = at == 4 ? 4 : 5; c->x[2] = at_once ? 6 : 0;
+        c->v[0].d[0] = c->v[0].d[1] = 0; c->v[0].f[0] = -1.0f;
+        f_7100c1525c(c);
+        wr32(tab + 0xa0, rd32(tab + 0xa0) ^ 1);
+    }
+}
+void h_options_list(Ctx *c) {
+    if (game_opt_five == 2) {
+        int s = opt_slot(c->x[0] + 0x1d0);
+        const uint32_t *list = (const uint32_t *)(uintptr_t)OPT_LIST(s < 0 ? 0 : opt_state[s].at == 4 ? 2 : 1);
+        memcpy((void *)(uintptr_t)OPTX, list + 1, 4 * list[0]);
+        wr32(OPTX + 0xffc, list[0]);
+    }
+    f_7100a32390(c);
 }

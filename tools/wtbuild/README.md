@@ -23,8 +23,9 @@ and the link step splits the runtime from the player's tables (below).
 
 ```
 cargo build --release --manifest-path tools/wtbuild/Cargo.toml
-tools/wtbuild/target/release/wtbuild setup --dump <your dump folder> [--jobs N] [--only <step> | --from <step>]
-                                           [--status] [--accept-modified] [--move-dump] [--mods <folder>] [--llvm <folder>]
+tools/wtbuild/target/release/wtbuild setup --dump <folder|.nsp|.xci> [--update <.nsp|.xci>] [--keys <prod.keys>]
+                                           [--jobs N] [--only <step> | --from <step>] [--status] [--accept-modified]
+                                           [--move-dump] [--mods <folder>] [--llvm <folder>]
 ```
 
 `--jobs N` defaults to half the logical CPUs (at most 24), for `compile` and `textures` too.
@@ -34,22 +35,23 @@ where it was never built, the launcher says to run the `cargo build` line above.
 
 ## Steps
 
-Your dump is one folder with what you extracted from your own console and copy of Bayonetta 3 with your own tools (this
-project decrypts nothing and reads no keys): `exefs/` (`main`, `sdk`, `subsdk0`, `rtld`, `main.npdm`, plain NSO files)
-and `romfs/` (the `.pkz` archives and `movie/`). Every step derives its files from the dump into `targets/` and `build/`
-(both ignored by git; never upload them). A finished step is skipped; `--from <step>` repeats it and the rest.
+Your dump can be either your own Switch **NSP / XCI** packages (base + Update 1.2.0, a merged XCI/NSP, or a folder holding
+both) together with your own console `prod.keys` (`src/switch/`; no keys or game data are ever shipped), or an already-extracted
+folder holding `exefs/` (`main`, `sdk`, `subsdk0`, `rtld`, `main.npdm`, plain NSO files), `romfs/` (the `.pkz` archives and
+`movie/`), and optionally `program1/`. Every step derives its files from the dump into `targets/` and `build/` (both ignored
+by git; never upload them). A finished step is skipped; `--from <step>` repeats it and the rest.
 
 | step | what |
 |---|---|
 | deps | the compiler (`deps/llvm` or the system's clang and lld) and, when the runtime is not prebuilt, its libraries (always runs) |
-| verify | the dump is the exact version this port handles (SHA-256, NSO build ID, RomFS manifest; `src/setup.rs`); explains a mismatch |
-| convert | main, sdk, subsdk0 (NSO) -> `targets/exefs/*.elf` (LZ4, segment hashes checked); the dump's romfs into `targets/romfs` (copied, hard links on the same drive, or moved with `--move-dump`) |
+| verify | the dump is the exact version this port handles (SHA-256, NSO build ID, RomFS manifest, and Program 1 for NSP/XCI; `src/setup.rs`); explains a mismatch |
+| convert | extracts Program 0 (`targets/exefs`, `targets/romfs`) and Program 1 (`targets/program1`) when given NSP/XCI, or places an extracted folder into `targets/`; converts `main`, `sdk`, `subsdk0` (NSO) -> `targets/exefs/*.elf` (LZ4, segment hashes checked) |
 | mods | optional: code mods (`*.pchtxt`, `*.ips`) patched into `targets/exefs/main.elf` ("Mods" below; always runs, to notice a changed mods folder) |
 | tables | `runtime/gen/` from your sdk and main (layout, imports, lifted SDK functions, SDK constants), plus the copies of `runtime/gen_static/` |
 | lift | your main.elf -> `build/gen_eh` (C) |
-| compile | `build/gen_eh` -> `build/obj` (clang -O2; the longest step) |
+| compile | `build/gen_eh` -> `build/obj` (clang -O2; the longest step). For this PC's own processor: `-march=x86-64-v3` with AVX2 and FMA, `-march=x86-64-v2` with SSE4.2, neither on an older one (`Target::cpu_level`; `WT_CPU_LEVEL=1\|2\|3` forces one). A build copied to an older processor must be compiled again there |
 | link | `build/game.so` with the runtime (prebuilt, or built here); `game.dll` and `witch-time-game.exe` on Windows |
-| book | the Old Picture Book's program (program 1, README "The picture book"), when the dump has a `program1/` folder: checked by size and SHA-256, then convert, tables, lift, compile and link on `targets/program1` and `build/program1` (`src/layout.rs`; `--program 1` runs the developer commands on them); skipped without it |
+| book | the Old Picture Book's program (program 1, README "The picture book"), automatically extracted from NSP/XCI or read from a `program1/` folder: checked by size and SHA-256, then convert, tables, lift, compile and link on `targets/program1` and `build/program1` (`src/layout.rs`; `--program 1` runs the developer commands on them); skipped without it |
 | text | the labels and values of the PC settings rows in the game's own text, as `mods/witchtime-pc-settings/` (from your dump's `ui_000.pkz`) |
 | check | skipped: the lifter's check against Unicorn is `tools/lifter-check` ("Regression tests" below) |
 
@@ -57,6 +59,8 @@ and `romfs/` (the `.pkz` archives and `movie/`). Every step derives its files fr
 
 Mostly for developers; `--repo <folder>` names the checkout (default: the current folder).
 
+- `extract <base.nsp|.xci|folder> [<update.nsp>] [--keys <prod.keys>] --out <folder>`: standalone extraction of Program 0 (`exefs/`, `romfs/`) and Program 1 (`program1/exefs/`, `program1/romfs/`) from your own Switch packages.
+- `find-keys [--dump <path>] [--update <path>]`: prints the path to an auto-discovered `prod.keys` file if one exists.
 - `nso2elf <in> <out>`, `lift <main.elf> <outdir> [--no-patches]`, `tables <repo>`, `compile [--jobs N]`, `link`: one step on its own.
 - `lift-words`: lines `<word> <pc> <entry> <end>` (hex) on stdin, one lifted statement a line out.
 - `runtime --out <dir>` (the prebuilt runtime, CI).
@@ -104,12 +108,32 @@ IPSwitch text patches (`.pchtxt`) and IPS / IPS32 patches (`.ips`), the formats 
 - **Build ID**: every file must name the build ID of your main (`@nsobid-<id>` / `<id>.ips`); a file for another build
   or module is refused.
 
+### Data mods
+
+A mod folder with a `romfs/` folder (`mods/<mod>/romfs/`, the emulators' layout) changes the game's data. It needs no
+build: the runtime reads it at the next start (`runtime/nnfs.c`), and the log's `romfs mods:` lines say what each mod's
+files did. A file replaces the game's file of the same path, or is added. The game's data is inside its `.pkz` archives,
+and those are layered file by file, so a mod ships only what it changes (#181). For `pl/pl0100.dat` of `pl_000.pkz`:
+
+- `romfs/pl_000.pkz` holding only the changed or new files (a whole repacked archive works too);
+- `romfs/pl_000/pl/pl0100.dat`: the file alone, in a folder named like its archive. A name the archive does not have is added;
+- `romfs/pl/pl0100.dat`: the file alone at its own path. It replaces only: a new name says nothing about its archive.
+
+Single files are read as they are (not compressed). A mod whose name sorts later wins, file by file; in one mod a
+single file wins over its archive. Added files take room in a fixed table of the game (about 31 KB of names in all);
+the log warns near it. Converted textures (below) are not made for a mod's textures: the game decodes those itself.
+
 ## Converted textures
 
 `wtbuild textures` is not a step of `setup`: the launcher runs it after a build that succeeds, unless `bc7_textures = off` or
 the drive lacks the room (#54); a build from the command line runs it by hand. It writes the game's 16,828 ASTC textures as BC7 to `build/cache/bc7`: 15.7 GB, and up to 3.2 GB more while it runs,
 about 16 minutes on 4 cores. It stops and resumes by family of archives (`src/texpack.rs`). `runtime/tex_pack.c`
 reads the result when `bc7_textures = on`; `docs/STATUS.md`, "Converted textures" has the choice of format and the numbers.
+
+An archive entry that does not decode (a damaged or altered `.pkz`) is left out with a `left out:` line and a closing
+`warning:` line, which the launcher shows; the pack is made from the rest, and the game decodes those files itself, if it
+can (#158). A disk that cannot be read or written still fails the step. `build/logs/textures.log` keeps every run's lines.
+A family is not made again once its shard exists: after the archive is replaced, remove the converted textures first.
 
 ASTC is decoded by the runtime's own `tex_decode.c` (`build.rs` compiles it in, through `src/tex_shim.c`), BC7 encoded by
 Intel's ISPC encoder (`intel_tex_2`). That crate packs its encoder for MSVC only: on `x86_64-pc-windows-gnullvm`, what
@@ -147,6 +171,38 @@ LLVM's own Windows release plus those builtins in `lib/clang/23/lib/windows/`. T
 program imports (its PE import table) against `build\`, `prebuilt\` and System32. `wtbuild smoke --target windows`
 runs the smoke test there, or on Linux under Wine; `wtbuild check-freestanding --target windows` checks the freestanding
 headers against mingw-w64's.
+
+### macOS
+
+Apple silicon only, built on a Mac (`src/target.rs`, `Target::MacOS`; there is no cross build and no prebuilt runtime
+yet). Linux's split with Mach-O's means: `libwitchtime.dylib` and `game.dylib` are both linked with `-undefined
+dynamic_lookup`, so what each takes from the other is looked up when the game starts, and the runtime names
+`game.dylib` (`@rpath`, beside it) as a library it needs. Apple's clang and linker are used (no `-fuse-ld=lld`, no
+`-mcx16`); the runtime's libraries are Homebrew's (`-I` / `-L` of `HOMEBREW_PREFIX`, else `/opt/homebrew`), with
+`runtime/macos` standing in for the two headers glibc and Mesa have and macOS lacks (`malloc.h`, `GL/gl.h`). Apple's
+linker refuses a library without libSystem, so `game.dylib` is not `-nostdlib`: the player's Mac needs the Command Line
+Tools' SDK. The lifted code is compiled with `runtime/freestanding` as elsewhere (`jmp_buf` is the system's there).
+`wtbuild smoke` runs as on Windows, with stand-ins for the game functions the runtime replaces (dyld looks up every
+symbol when it loads the library).
+
+### Android
+
+The same split again, for AArch64 Android 10 and later (`--target=aarch64-linux-android29`), in progress: the runtime
+is `libwitchtime.so` with `SDL_main` inside (`runtime/wt_main.c`: the app's SDLActivity loads it, and the player's
+files are in the app's external storage folder), built with the NDK's clang (`LLVM_ROOT=<ndk>/toolchains/llvm/prebuilt/
+linux-x86_64 wtbuild runtime --target android --out prebuilt-android`, after copying the Android builds of SDL3 and
+FFmpeg into that folder: the link looks for them there, the NDK's clang ignores `LIBRARY_PATH`). The player's PC
+compiles the lifted code with its bundled clang and no NDK (`wtbuild compile --target android`, objects in
+`build/obj_android`; `runtime/freestanding/setjmp.h` has bionic's `jmp_buf`) and links `game.so`
+(`wtbuild link --target android`, into `build/android/`) from `prebuilt-android/`, with the compiler-rt builtins and the NDK's stand-ins for
+bionic (`libc.so`, `libm.so`, `libdl.so`, symbol tables only) the runtime build copied there: the bundled clang has
+neither for that target, and `game.so` must name bionic as its need, since Android's linker resolves every symbol of
+`game.so` when the app loads it (before `libwitchtime.so`, which needs `game.so` and finds it loaded; the three SDK
+calls of the lifted sdk go through `game_bind`'s pointers there, as on Windows). The app is `android/` (README there);
+CI's job `android` builds SDL3, FFmpeg and glslang for Android (`android/build_deps.sh`), the runtime and the app. Not yet
+run on a device. The runtime's Android fixes are `#ifdef __ANDROID__`: fibers switched by a few lines of
+assembly (bionic has no `makecontext`), no `backtrace()` or sampling profiler, a GL 1.1 header and empty functions of
+its own (`runtime/posix/GL/gl_android.h`, `gl_android.c`: the NDK has no desktop OpenGL; the renderer there is Vulkan).
 
 ## Regression tests
 
