@@ -587,6 +587,7 @@ static void builtin_mods_init(void) {
         printf("builtin mods: %s is on (mods.ini)\n", WT_MOD_TRAINING_INF_HP_KEY);
 }
 static void rom_mods_init(void) {
+    return; /* Managed inputs reject mods; never resolve executable-relative mod paths. */
     const char *env = getenv("WT_MODS");
     char dir[MAX_PATH], tmp[MAX_PATH], ini_path[MAX_PATH], pat[MAX_PATH], want[2][MAX_PATH];
     if (env && (!_stricmp(env, "none") || !strcmp(env, "0"))) return;
@@ -702,6 +703,17 @@ static uint32_t split_path(const char *guest, Mount **mount, char *rel) {
     for (char *p = rel; *p; p++) if (*p == '/') *p = '\\';
     size_t len = strlen(rel);
     while (len > 0 && rel[len - 1] == '\\') rel[--len] = 0;
+    /* Guest paths must not escape a mounted account tree or truncate at MAX_PATH. */
+    if (strlen(rest) >= MAX_PATH || strlen(m->root) + len + 1 >= MAX_PATH ||
+        (m->work[0] && strlen(m->work) + len + 1 >= MAX_PATH)) return RESULT_PERMISSION_DENIED;
+    for (const char *part = rel; *part;) {
+        const char *end = strchr(part, '\\');
+        size_t n = end ? (size_t)(end - part) : strlen(part);
+        if (!n || (n == 1 && part[0] == '.') || (n == 2 && part[0] == '.' && part[1] == '.') ||
+            memchr(part, ':', n)) return RESULT_PERMISSION_DENIED;
+        if (!end) break;
+        part = end + 1;
+    }
     *mount = m;
     return 0;
 }
@@ -830,26 +842,30 @@ static HANDLE commit_mutex(void) {
     return mx;
 }
 static void commit_done(HANDLE mx) { if (mx) { ReleaseMutex(mx); CloseHandle(mx); } }
-static void journal_list(FILE *j, const char *work, const char *rel) {     /* every file of the working folder, depth first */
+static int journal_list(FILE *j, const char *work, const char *rel) {     /* every file of the working folder, depth first */
     char dir[MAX_PATH], pat[MAX_PATH], sub[MAX_PATH];
     WIN32_FIND_DATAA fd;
     join(dir, work, rel);
     snprintf(pat, sizeof pat, "%s\\*", dir);
     HANDLE h = FindFirstFileA(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int ok = 1;
     do {
         if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
         if (rel[0]) snprintf(sub, sizeof sub, "%s\\%s", rel, fd.cFileName); else snprintf(sub, sizeof sub, "%s", fd.cFileName);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { fprintf(j, "M\t%s\n", sub); journal_list(j, work, sub); }
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { fprintf(j, "M\t%s\n", sub); if (!journal_list(j, work, sub)) { ok = 0; break; } }
         else {
             char full[MAX_PATH];
             join(full, work, sub);
             HANDLE f = CreateFileA(full, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
-            if (f != INVALID_HANDLE_VALUE) { FlushFileBuffers(f); CloseHandle(f); }
+            if (f == INVALID_HANDLE_VALUE) { ok = 0; break; }
+            int flushed = FlushFileBuffers(f); CloseHandle(f);
+            if (!flushed) { ok = 0; break; }
             fprintf(j, "F\t%s\n", sub);
         }
     } while (FindNextFileA(h, &fd));
     FindClose(h);
+    return ok && !ferror(j);
 }
 /* Applies a decided commit: marker lines are "W <working folder>", "R <committed folder>", then "D rel" (delete),
  * "M rel" (make folder), "F rel" (move file). Every step can be repeated, so a commit interrupted here is finished by
@@ -867,8 +883,8 @@ static int journal_apply(const char *marker) {
         if (line[0] == 'W') snprintf(work, sizeof work, "%s", arg);
         else if (line[0] == 'R') snprintf(root, sizeof root, "%s", arg);
         else if (!root[0] || !work[0]) continue;
-        else if (line[0] == 'D') { join(a, root, arg); if (is_dir(a)) remove_tree(a); else DeleteFileA(a); n++; }
-        else if (line[0] == 'M') { join(a, root, arg); make_parents(a); CreateDirectoryA(a, NULL); }
+        else if (line[0] == 'D') { join(a, root, arg); if (is_dir(a)) remove_tree(a); else DeleteFileA(a); if (exists(a)) { fclose(j); return -2; } n++; }
+        else if (line[0] == 'M') { join(a, root, arg); make_parents(a); CreateDirectoryA(a, NULL); if (!is_dir(a)) { fclose(j); return -2; } }
         else if (line[0] == 'F') {
             join(a, work, arg); join(b, root, arg);
             if (exists(a)) { make_parents(b); if (!MoveFileExA(a, b, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { fclose(j); return -2; } }
@@ -876,7 +892,7 @@ static int journal_apply(const char *marker) {
         }
     }
     fclose(j);
-    DeleteFileA(marker);
+    if (!DeleteFileA(marker)) return -2;
     return n;
 }
 static int pid_alive(DWORD pid) {
@@ -888,13 +904,14 @@ static int pid_alive(DWORD pid) {
 }
 /* Before a save-type folder is mounted: finish a commit that was decided but not applied, and drop the working
  * folders and half-written journals of processes that no longer run. */
-static void journal_recover(const char *root) {
+static int journal_recover(const char *root) {
     char marker[MAX_PATH], pat[MAX_PATH], path[MAX_PATH];
     WIN32_FIND_DATAA fd;
     HANDLE mx = commit_mutex();
     snprintf(marker, sizeof marker, "%s.commit", root);
     if (exists(marker)) {
         int n = journal_apply(marker);
+        if (n < 0) { commit_done(mx); return 0; }
         printf("nn::fs: a commit of %s was interrupted after it was decided: finished now (%d changes)\n", root, n);
         trace_printf("     fs journal: interrupted commit of %s rolled forward (%d changes)\n", root, n);
     }
@@ -914,6 +931,7 @@ static void journal_recover(const char *root) {
         FindClose(h);
     }
     commit_done(mx);
+    return 1;
 }
 static uint32_t mount_add(const char *name, int kind, const char *root) {
     Mount *m = NULL;
@@ -929,7 +947,7 @@ static uint32_t mount_add(const char *name, int kind, const char *root) {
     if (kind != MK_ROM) {
         snprintf(m->work, MAX_PATH, "%s.work.%lu", root, (unsigned long)GetCurrentProcessId());
         remove_tree(m->work);                              /* a second mount in this process starts from the committed state */
-        CreateDirectoryA(m->work, NULL);
+        if (!CreateDirectoryA(m->work, NULL)) { fs_unlock(); return RESULT_GENERIC_FAILURE; }
     }
     m->kind = kind;
     fs_unlock();
@@ -950,7 +968,7 @@ static void fs_MountSaveData(Ctx *c) {                   /* (const char *name, c
     char dir[MAX_PATH];
     save_dir(dir, "save");
     if (!save_exists()) { trace_printf("     fs mount save data \"%s\": no save data (EnsureSaveData was not called)\n", STR(0)); RET(RESULT_TARGET_NOT_FOUND); return; }
-    journal_recover(dir);
+    if (!journal_recover(dir)) { RET(RESULT_GENERIC_FAILURE); return; }
     uint32_t r = mount_add(STR(0), MK_SAVE, dir);
     trace_printf("     fs mount save data \"%s\" -> %s, journal working folder %s.work.%lu (%x)\n", STR(0), dir, dir, (unsigned long)GetCurrentProcessId(), r);
     RET(r);
@@ -991,9 +1009,9 @@ static void fs_Commit(Ctx *c) {                          /* (const char *mount n
     if (ok) {
         fprintf(j, "W\t%s\nR\t%s\n", m->work, m->root);
         for (int i = 0; i < m->tomb_n; i++) fprintf(j, "D\t%s\n", m->tomb[i]);
-        journal_list(j, m->work, "");
-        ok = fflush(j) == 0 && FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(j)));
-        fclose(j);
+        ok = journal_list(j, m->work, "") && !ferror(j);
+        if (fflush(j) != 0 || !FlushFileBuffers((HANDLE)_get_osfhandle(_fileno(j)))) ok = 0;
+        if (fclose(j) != 0) ok = 0;
     }
     if (ok) ok = MoveFileExA(journal, marker, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);      /* the commit is decided here */
     if (ok) { changes = journal_apply(marker); ok = changes >= 0; }
