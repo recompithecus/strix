@@ -131,7 +131,7 @@ static DWORD WINAPI presence_thread(LPVOID unused) {
     return 0;
 }
 
-void presence_start(void) {
+void presence_start(void) { return; /* Managed runtime: no Discord IPC. */
     char on[8] = "on";
     gfx_ini_get("discord_presence", on, sizeof on);
     if (APP_ID[0] && _stricmp(on, "off")) CloseHandle(CreateThread(NULL, 0, presence_thread, NULL, 0, NULL));
